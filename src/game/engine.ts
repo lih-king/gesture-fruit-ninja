@@ -5,9 +5,10 @@ import {
   FRUIT_SCALE,
   drawFruitHalf,
   drawWholeFruit,
+  ensureFruitSprites,
 } from './fruits'
 import { HAND_CONNECTIONS, HandTracker, type TrackedHand } from './handTracker'
-import { BladeSmoother } from './oneEuro'
+import { BladeSmoother, mapComfortZone } from './oneEuro'
 import type { CameraStatus, FruitKind, GameMode, HudState, Screen } from './types'
 
 const BEST_CLASSIC = 'gesture-fruit-ninja:best:classic'
@@ -109,6 +110,15 @@ interface Blade {
   trail: TrailPoint[]
 }
 
+interface PathPoint {
+  x: number
+  y: number
+  t: number
+}
+
+const MAX_PARTICLES = 160
+const HIT_MARGIN = 1.15
+
 function readBest(key: string): number {
   try {
     const raw = localStorage.getItem(key)
@@ -161,6 +171,30 @@ function segmentHitsCircle(
   return Math.hypot(cx - px, cy - py) <= radius
 }
 
+function sweptHitsCircle(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  cx: number,
+  cy: number,
+  radius: number,
+): boolean {
+  const dist = Math.hypot(x2 - x1, y2 - y1)
+  const steps = Math.max(1, Math.ceil(dist / Math.max(6, radius * 0.35)))
+  let px = x1
+  let py = y1
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps
+    const nx = x1 + (x2 - x1) * t
+    const ny = y1 + (y2 - y1) * t
+    if (segmentHitsCircle(px, py, nx, ny, cx, cy, radius)) return true
+    px = nx
+    py = ny
+  }
+  return false
+}
+
 export class FruitGame {
   private readonly canvas: HTMLCanvasElement
   private readonly pipCanvas: HTMLCanvasElement
@@ -195,6 +229,9 @@ export class FruitGame {
   private pointer: Blade = this.emptyBlade()
   private gesture: Blade = this.emptyBlade()
   private pointerDown = false
+  private pointerPath: PathPoint[] = []
+  private bombSprite: HTMLCanvasElement | null = null
+  private lastHandVersion = -1
   private comboCount = 0
   private lastSliceAt = 0
   private comboText: string | null = null
@@ -226,6 +263,8 @@ export class FruitGame {
     this.onHud = onHud
     this.ctx = ctx
     this.audio.setMuted(readMuted())
+    ensureFruitSprites()
+    this.bombSprite = this.bakeBomb()
     this.resize()
     this.bind()
     this.seedAttract()
@@ -334,7 +373,6 @@ export class FruitGame {
     this.canvas.addEventListener('pointermove', this.onPointerMove)
     this.canvas.addEventListener('pointerup', this.onPointerUp)
     this.canvas.addEventListener('pointercancel', this.onPointerUp)
-    this.canvas.addEventListener('pointerleave', this.onPointerUp)
   }
 
   private unbind(): void {
@@ -344,7 +382,6 @@ export class FruitGame {
     this.canvas.removeEventListener('pointermove', this.onPointerMove)
     this.canvas.removeEventListener('pointerup', this.onPointerUp)
     this.canvas.removeEventListener('pointercancel', this.onPointerUp)
-    this.canvas.removeEventListener('pointerleave', this.onPointerUp)
   }
 
   private resize = (): void => {
@@ -371,23 +408,28 @@ export class FruitGame {
     this.pointer.py = point.y
     this.pointer.speed = 0
     this.pointer.trail = [{ x: point.x, y: point.y, t: performance.now(), speed: 0 }]
+    this.pointerPath = [{ x: point.x, y: point.y, t: performance.now() }]
   }
 
   private onPointerMove = (event: PointerEvent): void => {
     if (!this.pointerDown) return
     event.preventDefault()
-    const point = this.eventPoint(event)
-    this.pointer.px = this.pointer.x
-    this.pointer.py = this.pointer.y
-    this.pointer.x = point.x
-    this.pointer.y = point.y
+    const events = event.getCoalescedEvents?.() ?? [event]
+    const now = performance.now()
+    for (const item of events) {
+      const point = this.eventPoint(item)
+      this.pointerPath.push({ x: point.x, y: point.y, t: now })
+    }
+    this.consumePointerPath(now)
   }
 
   private onPointerUp = (event: PointerEvent): void => {
     if (!this.pointerDown) return
     event.preventDefault()
+    this.consumePointerPath(performance.now())
     this.pointerDown = false
     this.pointer.active = false
+    this.pointerPath = []
     this.endComboIfIdle()
   }
 
@@ -400,7 +442,7 @@ export class FruitGame {
     if (this.destroyed) return
     let dt = (now - this.lastNow) / 1000
     this.lastNow = now
-    dt = clamp(dt, 0, 0.033)
+    dt = clamp(dt, 0, 0.05)
 
     if (this.hitStop > 0) {
       this.hitStop -= dt
@@ -408,14 +450,14 @@ export class FruitGame {
     }
 
     this.updateGesture(now)
-    this.updatePointerBlade(now, dt)
+    if (this.pointerDown) this.consumePointerPath(now)
 
     if (this.screen === 'playing') this.updatePlay(dt, now)
     else this.updateAttract(dt)
 
     this.updateFx(dt, now)
     this.draw(now)
-    this.drawPip()
+    if (this.pip) this.drawPip()
 
     if (this.flash > 0) this.flash = Math.max(0, this.flash - dt * 2.4)
     if (this.shake > 0) this.shake = Math.max(0, this.shake - dt * 3.2)
@@ -438,13 +480,13 @@ export class FruitGame {
       return
     }
 
-    const detection = this.tracker.detect(now)
-    if (detection.fresh && detection.hand) {
-      const x = (1 - detection.hand.tipX) * this.width
-      const y = detection.hand.tipY * this.height
+    const hand = this.tracker.getLastHand()
+    const version = this.tracker.getHandVersion()
+    if (hand && version !== this.lastHandVersion) {
+      const x = mapComfortZone(1 - hand.tipX) * this.width
+      const y = mapComfortZone(hand.tipY) * this.height
       this.handBlade.observe(x, y, now)
-    } else if (detection.fresh && !detection.hand && !this.handBlade.isActive()) {
-      this.gesture.active = false
+      this.lastHandVersion = version
     }
 
     const sample = this.handBlade.sample(now)
@@ -463,14 +505,24 @@ export class FruitGame {
     this.gesture.speed = Math.hypot(sample.vx, sample.vy)
     this.gesture.active = true
     this.pushTrail(this.gesture, now)
+    this.sliceAlong(this.gesture, now, true)
   }
 
-  private updatePointerBlade(now: number, dt: number): void {
-    if (!this.pointerDown) return
-    const dx = this.pointer.x - this.pointer.px
-    const dy = this.pointer.y - this.pointer.py
-    this.pointer.speed = Math.hypot(dx, dy) / Math.max(dt, 0.001)
-    this.pushTrail(this.pointer, now)
+  private consumePointerPath(now: number): void {
+    if (this.pointerPath.length === 0) return
+    for (const point of this.pointerPath) {
+      const dt = Math.max(0.001, (point.t - (this.pointer.trail[this.pointer.trail.length - 1]?.t ?? point.t)) / 1000)
+      this.pointer.px = this.pointer.x
+      this.pointer.py = this.pointer.y
+      this.pointer.x = point.x
+      this.pointer.y = point.y
+      this.pointer.speed = Math.hypot(this.pointer.x - this.pointer.px, this.pointer.y - this.pointer.py) / dt
+      this.pointer.active = true
+      this.pushTrail(this.pointer, point.t || now)
+      this.sliceAlong(this.pointer, now, true)
+    }
+    const last = this.pointerPath[this.pointerPath.length - 1]
+    this.pointerPath = last ? [last] : []
   }
 
   private pushTrail(blade: Blade, now: number): void {
@@ -521,8 +573,7 @@ export class FruitGame {
       half.life -= dt
     }
 
-    this.trySlice(this.pointer, now, this.pointerDown)
-    this.trySlice(this.gesture, now, this.gesture.active)
+    // Pointer and hand slices are resolved as soon as input arrives.
 
     const missed: Fruit[] = []
     this.fruits = this.fruits.filter((fruit) => {
@@ -676,15 +727,14 @@ export class FruitGame {
     return clamp(Math.min(this.width, this.height) * 0.074, 30, 62)
   }
 
-  private trySlice(blade: Blade, now: number, armed: boolean): void {
+  private sliceAlong(blade: Blade, now: number, armed: boolean): void {
     if (this.screen !== 'playing' || !armed || !blade.active) return
     const moved = Math.hypot(blade.x - blade.px, blade.y - blade.py)
-    if (moved < 2 && blade.speed < 180) return
-    const minSpeed = blade === this.gesture ? 280 : 160
-    if (blade.speed < minSpeed && moved < 8) return
+    if (moved < 0.8) return
+    if (blade === this.gesture && blade.speed < 70 && moved < 3) return
 
     for (const bomb of this.bombs) {
-      if (segmentHitsCircle(blade.px, blade.py, blade.x, blade.y, bomb.x, bomb.y, bomb.r * 0.92)) {
+      if (sweptHitsCircle(blade.px, blade.py, blade.x, blade.y, bomb.x, bomb.y, bomb.r * HIT_MARGIN)) {
         this.explodeBomb(bomb)
         return
       }
@@ -692,7 +742,7 @@ export class FruitGame {
 
     for (const fruit of this.fruits) {
       if (fruit.sliced) continue
-      if (!segmentHitsCircle(blade.px, blade.py, blade.x, blade.y, fruit.x, fruit.y, fruit.r * 0.92)) {
+      if (!sweptHitsCircle(blade.px, blade.py, blade.x, blade.y, fruit.x, fruit.y, fruit.r * HIT_MARGIN)) {
         continue
       }
       this.sliceFruit(fruit, blade, now)
@@ -753,7 +803,7 @@ export class FruitGame {
       this.comboText = `${this.comboCount} 连切! +${bonus}`
       this.comboKey += 1
       this.comboUntil = now + 900
-      this.hitStop = 0.08
+      this.hitStop = 0.04
       this.audio.combo(this.comboCount)
       this.floaters.push({
         x,
@@ -778,7 +828,7 @@ export class FruitGame {
     for (let i = 0; i < 46; i++) {
       const angle = Math.random() * Math.PI * 2
       const speed = 80 + Math.random() * 420
-      this.particles.push({
+      this.pushParticle({
         x: bomb.x,
         y: bomb.y,
         vx: Math.cos(angle) * speed,
@@ -817,7 +867,7 @@ export class FruitGame {
       const spread = angle + Math.PI / 2 + (Math.random() - 0.5) * 1.6
       const dir = i % 2 === 0 ? 1 : -1
       const speed = 120 + Math.random() * 340
-      this.particles.push({
+      this.pushParticle({
         x: fruit.x,
         y: fruit.y,
         vx: Math.cos(spread) * speed * dir + fruit.vx * 0.2,
@@ -835,7 +885,7 @@ export class FruitGame {
   private spawnFuseSpark(bomb: Bomb): void {
     const fx = bomb.x + Math.cos(bomb.rotation - 0.8) * bomb.r * 0.2
     const fy = bomb.y - bomb.r * 1.15
-    this.particles.push({
+    this.pushParticle({
       x: fx,
       y: fy,
       vx: (Math.random() - 0.5) * 40,
@@ -847,6 +897,11 @@ export class FruitGame {
       gravity: 40,
       kind: 'spark',
     })
+  }
+
+  private pushParticle(particle: Particle): void {
+    if (this.particles.length >= MAX_PARTICLES) this.particles.shift()
+    this.particles.push(particle)
   }
 
   private addSplatter(x: number, y: number, color: string): void {
@@ -938,40 +993,101 @@ export class FruitGame {
 
   private drawBlade(ctx: CanvasRenderingContext2D, trail: TrailPoint[]): void {
     if (trail.length < 2) return
-    const drawRibbon = (widthScale: number, color: string, blur: number) => {
-      ctx.save()
-      ctx.lineJoin = 'round'
-      ctx.lineCap = 'round'
-      ctx.strokeStyle = color
-      ctx.shadowColor = color
-      ctx.shadowBlur = blur
-      for (let i = 1; i < trail.length; i++) {
-        const prev = trail[i - 1]
-        const point = trail[i]
-        if (!prev || !point) continue
-        const age = i / trail.length
-        const speedBoost = clamp(point.speed / 1800, 0.35, 1.4)
-        ctx.lineWidth = (2 + age * 10) * widthScale * speedBoost
-        ctx.globalAlpha = 0.15 + age * 0.85
-        ctx.beginPath()
-        ctx.moveTo(prev.x, prev.y)
-        ctx.lineTo(point.x, point.y)
-        ctx.stroke()
+    const samples = this.sampleTrail(trail)
+    if (samples.length < 2) return
+
+    const fillRibbon = (widthScale: number, color: string) => {
+      ctx.beginPath()
+      for (let i = 0; i < samples.length; i++) {
+        const point = samples[i]
+        const prev = samples[Math.max(0, i - 1)]
+        const next = samples[Math.min(samples.length - 1, i + 1)]
+        if (!point || !prev || !next) continue
+        const dx = next.x - prev.x
+        const dy = next.y - prev.y
+        const len = Math.hypot(dx, dy) || 1
+        const age = i / (samples.length - 1)
+        const speedBoost = clamp(point.speed / 1800, 0.4, 1.35)
+        const half = (1.2 + age * 7.5) * widthScale * speedBoost
+        const ox = (-dy / len) * half
+        const oy = (dx / len) * half
+        if (i === 0) ctx.moveTo(point.x + ox, point.y + oy)
+        else ctx.lineTo(point.x + ox, point.y + oy)
       }
-      ctx.restore()
+      for (let i = samples.length - 1; i >= 0; i--) {
+        const point = samples[i]
+        const prev = samples[Math.max(0, i - 1)]
+        const next = samples[Math.min(samples.length - 1, i + 1)]
+        if (!point || !prev || !next) continue
+        const dx = next.x - prev.x
+        const dy = next.y - prev.y
+        const len = Math.hypot(dx, dy) || 1
+        const age = i / (samples.length - 1)
+        const speedBoost = clamp(point.speed / 1800, 0.4, 1.35)
+        const half = (1.2 + age * 7.5) * widthScale * speedBoost
+        const ox = (-dy / len) * half
+        const oy = (dx / len) * half
+        ctx.lineTo(point.x - ox, point.y - oy)
+      }
+      ctx.closePath()
+      ctx.fillStyle = color
+      ctx.fill()
     }
-    drawRibbon(2.4, 'rgba(255, 196, 72, 0.55)', 18)
-    drawRibbon(1.6, 'rgba(90, 230, 255, 0.8)', 14)
-    drawRibbon(0.55, 'rgba(255,255,255,0.95)', 6)
+
+    ctx.save()
+    fillRibbon(2.3, 'rgba(255, 196, 72, 0.28)')
+    fillRibbon(1.45, 'rgba(90, 230, 255, 0.42)')
+    fillRibbon(0.55, 'rgba(255, 255, 255, 0.92)')
+    ctx.restore()
+  }
+
+  private sampleTrail(trail: TrailPoint[]): TrailPoint[] {
+    if (trail.length < 3) return trail
+    const out: TrailPoint[] = []
+    for (let i = 0; i < trail.length - 1; i++) {
+      const p0 = trail[Math.max(0, i - 1)]
+      const p1 = trail[i]
+      const p2 = trail[i + 1]
+      const p3 = trail[Math.min(trail.length - 1, i + 2)]
+      if (!p0 || !p1 || !p2 || !p3) continue
+      const steps = 3
+      for (let s = 0; s < steps; s++) {
+        const t = s / steps
+        out.push({
+          x: this.catmull(p0.x, p1.x, p2.x, p3.x, t),
+          y: this.catmull(p0.y, p1.y, p2.y, p3.y, t),
+          t: p1.t,
+          speed: p1.speed + (p2.speed - p1.speed) * t,
+        })
+      }
+    }
+    const last = trail[trail.length - 1]
+    if (last) out.push(last)
+    return out
+  }
+
+  private catmull(p0: number, p1: number, p2: number, p3: number, t: number): number {
+    const t2 = t * t
+    const t3 = t2 * t
+    return 0.5 * (
+      2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3
+    )
   }
 
   private drawFlashes(ctx: CanvasRenderingContext2D): void {
     for (const flash of this.flashes) {
       ctx.save()
       ctx.globalAlpha = clamp(flash.life / 0.12, 0, 1)
+      ctx.strokeStyle = 'rgba(154, 246, 255, 0.45)'
+      ctx.lineWidth = 8
+      ctx.beginPath()
+      ctx.moveTo(flash.x1, flash.y1)
+      ctx.lineTo(flash.x2, flash.y2)
+      ctx.stroke()
       ctx.strokeStyle = '#fffef6'
-      ctx.shadowColor = '#9af6ff'
-      ctx.shadowBlur = 12
       ctx.lineWidth = 3
       ctx.beginPath()
       ctx.moveTo(flash.x1, flash.y1)
@@ -998,21 +1114,15 @@ export class FruitGame {
     ctx.translate(bomb.x, bomb.y)
     ctx.rotate(bomb.rotation)
     const r = bomb.r
-    const body = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r)
-    body.addColorStop(0, '#6d7380')
-    body.addColorStop(0.45, '#2a2e36')
-    body.addColorStop(1, '#0c0d10')
-    ctx.fillStyle = body
-    ctx.beginPath()
-    ctx.arc(0, 0, r, 0, Math.PI * 2)
-    ctx.fill()
-    ctx.strokeStyle = 'rgba(255,255,255,0.18)'
-    ctx.lineWidth = 2
-    ctx.beginPath()
-    ctx.arc(-r * 0.15, -r * 0.1, r * 0.72, Math.PI * 1.05, Math.PI * 1.55)
-    ctx.stroke()
-    ctx.fillStyle = '#1a1c22'
-    ctx.fillRect(-r * 0.16, -r * 1.05, r * 0.32, r * 0.28)
+    if (this.bombSprite) {
+      const size = r * 2.4
+      ctx.drawImage(this.bombSprite, -size / 2, -size / 2, size, size)
+    } else {
+      ctx.fillStyle = '#1a1d24'
+      ctx.beginPath()
+      ctx.arc(0, 0, r, 0, Math.PI * 2)
+      ctx.fill()
+    }
     ctx.strokeStyle = '#c4a06a'
     ctx.lineWidth = 2.4
     ctx.beginPath()
@@ -1087,6 +1197,32 @@ export class FruitGame {
       ctx.arc(p.x, p.y, i === 8 ? 5 : 2.4, 0, Math.PI * 2)
       ctx.fill()
     }
+  }
+
+  private bakeBomb(): HTMLCanvasElement {
+    const canvas = document.createElement('canvas')
+    canvas.width = 128
+    canvas.height = 128
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return canvas
+    const r = 48
+    ctx.translate(64, 64)
+    const body = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r)
+    body.addColorStop(0, '#6d7380')
+    body.addColorStop(0.45, '#2a2e36')
+    body.addColorStop(1, '#0c0d10')
+    ctx.fillStyle = body
+    ctx.beginPath()
+    ctx.arc(0, 0, r, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)'
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    ctx.arc(-r * 0.15, -r * 0.1, r * 0.72, Math.PI * 1.05, Math.PI * 1.55)
+    ctx.stroke()
+    ctx.fillStyle = '#1a1c22'
+    ctx.fillRect(-r * 0.16, -r * 1.05, r * 0.32, r * 0.28)
+    return canvas
   }
 
   private paintWood(width: number, height: number): HTMLCanvasElement {

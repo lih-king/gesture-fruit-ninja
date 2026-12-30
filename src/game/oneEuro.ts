@@ -27,7 +27,7 @@ export class OneEuroFilter {
   private readonly beta: number
   private readonly dCutoff: number
 
-  constructor(minCutoff = 1.4, beta = 0.02, dCutoff = 1.0) {
+  constructor(minCutoff = 1.7, beta = 0.08, dCutoff = 1.0) {
     this.minCutoff = minCutoff
     this.beta = beta
     this.dCutoff = dCutoff
@@ -61,9 +61,11 @@ export class OneEuroFilter {
   }
 }
 
+const GRACE_MS = 140
+
 export class BladeSmoother {
-  private readonly fx = new OneEuroFilter(1.55, 0.028, 1.0)
-  private readonly fy = new OneEuroFilter(1.55, 0.028, 1.0)
+  private readonly fx = new OneEuroFilter(1.8, 0.09, 1.0)
+  private readonly fy = new OneEuroFilter(1.8, 0.09, 1.0)
   private x = 0
   private y = 0
   private vx = 0
@@ -78,8 +80,8 @@ export class BladeSmoother {
       const dt = Math.max(0.001, (now - this.lastSeen) / 1000)
       const nvx = (x - this.x) / dt
       const nvy = (y - this.y) / dt
-      this.vx = this.vx * 0.35 + nvx * 0.65
-      this.vy = this.vy * 0.35 + nvy * 0.65
+      this.vx = this.vx * 0.25 + nvx * 0.75
+      this.vy = this.vy * 0.25 + nvy * 0.75
     } else {
       this.vx = 0
       this.vy = 0
@@ -93,7 +95,7 @@ export class BladeSmoother {
   sample(now: number): { x: number; y: number; vx: number; vy: number; predicted: boolean } | null {
     if (!this.active) return null
     const gap = now - this.lastSeen
-    if (gap > 120) {
+    if (gap > GRACE_MS) {
       this.reset()
       return null
     }
@@ -101,7 +103,7 @@ export class BladeSmoother {
       return { x: this.x, y: this.y, vx: this.vx, vy: this.vy, predicted: false }
     }
     const dt = gap / 1000
-    const damp = Math.exp(-gap / 90)
+    const damp = Math.exp(-gap / 110)
     return {
       x: this.x + this.vx * dt * damp,
       y: this.y + this.vy * dt * damp,
@@ -122,4 +124,14 @@ export class BladeSmoother {
   isActive(): boolean {
     return this.active
   }
+}
+
+/** Map the central 65% of the camera frame onto the full playfield. */
+export function mapComfortZone(normalized: number): number {
+  const zone = 0.65
+  const pad = (1 - zone) / 2
+  const mapped = (normalized - pad) / zone
+  if (mapped < 0) return 0
+  if (mapped > 1) return 1
+  return mapped
 }

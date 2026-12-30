@@ -60,7 +60,13 @@ export class HandTracker {
   private video: HTMLVideoElement | null = null
   private lastVideoTime = -1
   private lastTimestamp = 0
+  private lastDetectAt = 0
   private starting: Promise<CameraStatus> | null = null
+  private sampling = false
+  private frameHandle = 0
+  private detectCanvas: HTMLCanvasElement | null = null
+  private detectCtx: CanvasRenderingContext2D | null = null
+  private handVersion = 0
   status: CameraStatus = 'idle'
   message = '未开启摄像头，可用鼠标或触控游玩'
 
@@ -73,20 +79,41 @@ export class HandTracker {
     return this.starting
   }
 
+  /** Run detection off the render loop, at most ~30Hz, only when the camera frame advances. */
+  startSampling(): void {
+    if (this.sampling) return
+    this.sampling = true
+    this.scheduleSample()
+  }
+
+  stopSampling(): void {
+    this.sampling = false
+    const video = this.video
+    if (video && this.frameHandle && 'cancelVideoFrameCallback' in video) {
+      video.cancelVideoFrameCallback(this.frameHandle)
+    } else if (this.frameHandle) {
+      window.clearTimeout(this.frameHandle)
+    }
+    this.frameHandle = 0
+  }
+
   detect(now: number): { fresh: boolean; hand: TrackedHand | null } {
     const video = this.video
     const landmarker = this.landmarker
     if (!video || !landmarker || video.readyState < 2) return { fresh: false, hand: this.lastHand }
     if (video.currentTime === this.lastVideoTime) return { fresh: false, hand: this.lastHand }
+    if (now - this.lastDetectAt < 32) return { fresh: false, hand: this.lastHand }
     this.lastVideoTime = video.currentTime
+    this.lastDetectAt = now
 
     let timestamp = now
     if (timestamp <= this.lastTimestamp) timestamp = this.lastTimestamp + 1
     this.lastTimestamp = timestamp
 
+    const source = this.compactFrame(video)
     let result: HandLandmarkerResult
     try {
-      result = landmarker.detectForVideo(video, timestamp)
+      result = landmarker.detectForVideo(source, timestamp)
     } catch {
       return { fresh: false, hand: this.lastHand }
     }
@@ -98,12 +125,14 @@ export class HandTracker {
         this.status = 'no-hand'
         this.message = '未检测到手，请把手伸进画面；也可继续用鼠标或触控'
       }
+      this.handVersion += 1
       return { fresh: true, hand: null }
     }
 
     const tip = hand[8]
     if (!tip) {
       this.lastHand = null
+      this.handVersion += 1
       return { fresh: true, hand: null }
     }
 
@@ -114,6 +143,7 @@ export class HandTracker {
       tipX: tip.x,
       tipY: tip.y,
     }
+    this.handVersion += 1
     return { fresh: true, hand: this.lastHand }
   }
 
@@ -121,11 +151,16 @@ export class HandTracker {
     return this.lastHand
   }
 
+  getHandVersion(): number {
+    return this.handVersion
+  }
+
   getVideo(): HTMLVideoElement | null {
     return this.video
   }
 
   stop(): void {
+    this.stopSampling()
     this.stream?.getTracks().forEach((track) => track.stop())
     this.stream = null
     if (this.video) {
@@ -163,8 +198,9 @@ export class HandTracker {
         audio: false,
         video: {
           facingMode: 'user',
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+          width: { ideal: 480 },
+          height: { ideal: 360 },
+          frameRate: { ideal: 30, max: 30 },
         },
       })
     } catch (error) {
@@ -196,7 +232,39 @@ export class HandTracker {
     this.landmarker = landmarker
     this.status = 'no-hand'
     this.message = '摄像头已开启，请把手伸进画面'
+    this.startSampling()
     return this.status
+  }
+
+  private scheduleSample(): void {
+    if (!this.sampling) return
+    const video = this.video
+    const run = (now: number) => {
+      if (!this.sampling) return
+      this.detect(now)
+      this.scheduleSample()
+    }
+    if (video && 'requestVideoFrameCallback' in video) {
+      this.frameHandle = video.requestVideoFrameCallback((now) => run(now))
+      return
+    }
+    this.frameHandle = window.setTimeout(() => run(performance.now()), 33)
+  }
+
+  private compactFrame(video: HTMLVideoElement): HTMLCanvasElement | HTMLVideoElement {
+    const width = 320
+    const height = 240
+    if (!this.detectCanvas) {
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = height
+      this.detectCanvas = canvas
+      this.detectCtx = canvas.getContext('2d', { alpha: false })
+    }
+    const ctx = this.detectCtx
+    if (!ctx || !this.detectCanvas) return video
+    ctx.drawImage(video, 0, 0, width, height)
+    return this.detectCanvas
   }
 
   private async createLandmarker(): Promise<HandLandmarker | null> {

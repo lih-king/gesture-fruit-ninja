@@ -246,6 +246,66 @@ function drawKiwi(ctx: CanvasRenderingContext2D, r: number): void {
 }
 
 
+const SPRITE_SIZE = 192
+const SPRITE_RADIUS = 56
+
+interface FruitSprites {
+  whole: HTMLCanvasElement
+  left: HTMLCanvasElement
+  right: HTMLCanvasElement
+}
+
+let spriteCache: Record<FruitKind, FruitSprites> | null = null
+
+function makeSpriteCanvas(): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  const canvas = document.createElement('canvas')
+  canvas.width = SPRITE_SIZE
+  canvas.height = SPRITE_SIZE
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  return { canvas, ctx }
+}
+
+function bakeWhole(kind: FruitKind): HTMLCanvasElement {
+  const made = makeSpriteCanvas()
+  if (!made) return document.createElement('canvas')
+  const { canvas, ctx } = made
+  ctx.translate(SPRITE_SIZE / 2, SPRITE_SIZE / 2 + 4)
+  ctx.fillStyle = 'rgba(0,0,0,0.28)'
+  ctx.beginPath()
+  ctx.ellipse(0, SPRITE_RADIUS * 0.72, SPRITE_RADIUS * 0.72, SPRITE_RADIUS * 0.22, 0, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.translate(0, -4)
+  drawFruitBody(ctx, kind, SPRITE_RADIUS)
+  return canvas
+}
+
+function bakeHalf(kind: FruitKind, side: 1 | -1): HTMLCanvasElement {
+  const made = makeSpriteCanvas()
+  if (!made) return document.createElement('canvas')
+  const { canvas, ctx } = made
+  ctx.translate(SPRITE_SIZE / 2, SPRITE_SIZE / 2)
+  paintFruitHalf(ctx, kind, SPRITE_RADIUS, side)
+  return canvas
+}
+
+export function ensureFruitSprites(): void {
+  if (spriteCache) return
+  const cache = {} as Record<FruitKind, FruitSprites>
+  for (const kind of FRUIT_KINDS) {
+    cache[kind] = {
+      whole: bakeWhole(kind),
+      left: bakeHalf(kind, -1),
+      right: bakeHalf(kind, 1),
+    }
+  }
+  spriteCache = cache
+}
+
+function spriteScale(r: number): number {
+  return r / SPRITE_RADIUS
+}
+
 export function drawWholeFruit(
   ctx: CanvasRenderingContext2D,
   kind: FruitKind,
@@ -254,13 +314,14 @@ export function drawWholeFruit(
   r: number,
   rotation: number,
 ): void {
+  ensureFruitSprites()
+  const sprite = spriteCache?.[kind]?.whole
+  if (!sprite) return
+  const size = SPRITE_SIZE * spriteScale(r)
   ctx.save()
   ctx.translate(x, y)
   ctx.rotate(rotation)
-  ctx.shadowColor = 'rgba(0,0,0,0.35)'
-  ctx.shadowBlur = r * 0.35
-  ctx.shadowOffsetY = r * 0.12
-  drawFruitBody(ctx, kind, r)
+  ctx.drawImage(sprite, -size / 2, -size / 2, size, size)
   ctx.restore()
 }
 
@@ -357,21 +418,13 @@ function drawHalfFlesh(ctx: CanvasRenderingContext2D, kind: FruitKind, r: number
   ctx.fill()
 }
 
-export function drawFruitHalf(
+function paintFruitHalf(
   ctx: CanvasRenderingContext2D,
   kind: FruitKind,
-  x: number,
-  y: number,
   r: number,
-  rotation: number,
-  cutAngle: number,
   side: 1 | -1,
 ): void {
   ctx.save()
-  ctx.translate(x, y)
-  ctx.rotate(rotation)
-  // Keep the rind readable, then present the cut face along the slash.
-  ctx.rotate(cutAngle)
   ctx.scale(side, 1)
   ctx.beginPath()
   ctx.rect(0, -r * 1.6, r * 1.8, r * 3.2)
@@ -398,5 +451,27 @@ export function drawFruitHalf(
   ctx.moveTo(0, -r * 0.96)
   ctx.lineTo(0, r * 0.96)
   ctx.stroke()
+  ctx.restore()
+}
+
+export function drawFruitHalf(
+  ctx: CanvasRenderingContext2D,
+  kind: FruitKind,
+  x: number,
+  y: number,
+  r: number,
+  rotation: number,
+  cutAngle: number,
+  side: 1 | -1,
+): void {
+  ensureFruitSprites()
+  const sprites = spriteCache?.[kind]
+  const sprite = side > 0 ? sprites?.right : sprites?.left
+  if (!sprite) return
+  const size = SPRITE_SIZE * spriteScale(r)
+  ctx.save()
+  ctx.translate(x, y)
+  ctx.rotate(rotation + cutAngle)
+  ctx.drawImage(sprite, -size / 2, -size / 2, size, size)
   ctx.restore()
 }
