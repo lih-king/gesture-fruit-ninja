@@ -43,6 +43,45 @@ export interface TrackedHand {
   tipY: number
 }
 
+interface LandmarkLike {
+  x: number
+  y: number
+  z: number
+  visibility?: number
+  presence?: number
+}
+
+function landmarkUsable(lm: LandmarkLike | undefined): lm is LandmarkLike {
+  if (!lm) return false
+  if (!Number.isFinite(lm.x) || !Number.isFinite(lm.y)) return false
+  if (lm.x < -0.05 || lm.x > 1.05 || lm.y < -0.05 || lm.y > 1.05) return false
+  if (typeof lm.visibility === 'number' && lm.visibility > 0 && lm.visibility < 0.25) return false
+  if (typeof lm.presence === 'number' && lm.presence > 0 && lm.presence < 0.25) return false
+  return true
+}
+
+/** Prefer the index tip. Fast travel is kept; only a missing or unusable tip falls back. */
+export function resolveBladeTip(landmarks: LandmarkLike[]): { x: number; y: number } | null {
+  const tip = landmarks[8]
+  const dip = landmarks[7]
+  const palm = landmarks[9]
+  const wrist = landmarks[0]
+
+  if (landmarkUsable(tip)) return { x: tip.x, y: tip.y }
+  if (landmarkUsable(dip)) return { x: dip.x, y: dip.y }
+
+  if (landmarkUsable(palm)) {
+    if (landmarkUsable(wrist)) {
+      return {
+        x: palm.x + (palm.x - wrist.x) * 0.85,
+        y: palm.y + (palm.y - wrist.y) * 0.85,
+      }
+    }
+    return { x: palm.x, y: Math.max(0, palm.y - 0.08) }
+  }
+  return null
+}
+
 function statusFromMediaError(error: unknown): CameraStatus {
   const name = error instanceof DOMException ? error.name : ''
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
@@ -119,19 +158,13 @@ export class HandTracker {
     }
 
     const hand = result.landmarks[0]
-    if (!hand || hand.length < 9) {
+    const tip = hand ? resolveBladeTip(hand) : null
+    if (!hand || !tip) {
       this.lastHand = null
       if (this.status === 'tracking' || this.status === 'no-hand') {
         this.status = 'no-hand'
         this.message = '未检测到手，请把手伸进画面；也可继续用鼠标或触控'
       }
-      this.handVersion += 1
-      return { fresh: true, hand: null }
-    }
-
-    const tip = hand[8]
-    if (!tip) {
-      this.lastHand = null
       this.handVersion += 1
       return { fresh: true, hand: null }
     }
@@ -194,15 +227,7 @@ export class HandTracker {
     }
 
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: {
-          facingMode: 'user',
-          width: { ideal: 480 },
-          height: { ideal: 360 },
-          frameRate: { ideal: 30, max: 30 },
-        },
-      })
+      this.stream = await this.openCamera()
     } catch (error) {
       this.status = statusFromMediaError(error)
       this.message =
@@ -267,6 +292,40 @@ export class HandTracker {
     return this.detectCanvas
   }
 
+  private async openCamera(): Promise<MediaStream> {
+    const attempts: MediaTrackConstraints[] = [
+      {
+        facingMode: 'user',
+        width: { ideal: 480 },
+        height: { ideal: 360 },
+        frameRate: { ideal: 60, min: 30 },
+      },
+      {
+        facingMode: 'user',
+        width: { ideal: 320 },
+        height: { ideal: 240 },
+        frameRate: { ideal: 60, min: 30 },
+      },
+      {
+        facingMode: 'user',
+        width: { ideal: 480 },
+        height: { ideal: 360 },
+        frameRate: { ideal: 30 },
+      },
+    ]
+    let lastError: unknown = null
+    for (const video of attempts) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: false, video })
+      } catch (error) {
+        lastError = error
+        const name = error instanceof DOMException ? error.name : ''
+        if (name !== 'OverconstrainedError' && name !== 'ConstraintNotSatisfiedError') throw error
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('camera unavailable')
+  }
+
   private async createLandmarker(): Promise<HandLandmarker | null> {
     for (const wasm of WASM_SOURCES) {
       let vision
@@ -285,9 +344,9 @@ export class HandTracker {
               },
               runningMode: 'VIDEO',
               numHands: 1,
-              minHandDetectionConfidence: 0.35,
-              minHandPresenceConfidence: 0.35,
-              minTrackingConfidence: 0.35,
+              minHandDetectionConfidence: 0.2,
+              minHandPresenceConfidence: 0.2,
+              minTrackingConfidence: 0.18,
             })
           } catch {
             // Try the next delegate, model mirror, or WASM source.

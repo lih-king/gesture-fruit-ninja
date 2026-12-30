@@ -61,7 +61,7 @@ export class OneEuroFilter {
   }
 }
 
-const GRACE_MS = 140
+const GRACE_MS = 260
 
 export class BladeSmoother {
   private readonly fx = new OneEuroFilter(1.8, 0.09, 1.0)
@@ -103,7 +103,7 @@ export class BladeSmoother {
       return { x: this.x, y: this.y, vx: this.vx, vy: this.vy, predicted: false }
     }
     const dt = gap / 1000
-    const damp = Math.exp(-gap / 110)
+    const damp = Math.exp(-gap / 180)
     return {
       x: this.x + this.vx * dt * damp,
       y: this.y + this.vy * dt * damp,
@@ -126,12 +126,31 @@ export class BladeSmoother {
   }
 }
 
-/** Map the central 65% of the camera frame onto the full playfield. */
-export function mapComfortZone(normalized: number): number {
-  const zone = 0.65
-  const pad = (1 - zone) / 2
-  const mapped = (normalized - pad) / zone
+/** Active camera region that maps onto the full playfield. */
+export const COMFORT_ZONE = {
+  x0: 0.16,
+  x1: 0.84,
+  y0: 0.14,
+  y1: 0.68,
+} as const
+
+function mapRange(normalized: number, start: number, end: number): number {
+  const mapped = (normalized - start) / (end - start)
   if (mapped < 0) return 0
   if (mapped > 1) return 1
   return mapped
+}
+
+/** Horizontal comfort mapping: camera x 16%–84% covers the full screen width. */
+export function mapComfortX(normalized: number): number {
+  return mapRange(normalized, COMFORT_ZONE.x0, COMFORT_ZONE.x1)
+}
+
+/**
+ * Vertical comfort mapping shifted upward.
+ * Camera y 14%–68% covers the full screen height, so the blade can reach
+ * the bottom while the wrist is still inside the webcam frame.
+ */
+export function mapComfortY(normalized: number): number {
+  return mapRange(normalized, COMFORT_ZONE.y0, COMFORT_ZONE.y1)
 }

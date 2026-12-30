@@ -8,7 +8,7 @@ import {
   ensureFruitSprites,
 } from './fruits'
 import { HAND_CONNECTIONS, HandTracker, type TrackedHand } from './handTracker'
-import { BladeSmoother, mapComfortZone } from './oneEuro'
+import { BladeSmoother, COMFORT_ZONE, mapComfortX, mapComfortY } from './oneEuro'
 import type { CameraStatus, FruitKind, GameMode, HudState, Screen } from './types'
 
 const BEST_CLASSIC = 'gesture-fruit-ninja:best:classic'
@@ -232,6 +232,9 @@ export class FruitGame {
   private pointerPath: PathPoint[] = []
   private bombSprite: HTMLCanvasElement | null = null
   private lastHandVersion = -1
+  private lastGestureAt = 0
+  private lastGestureX = 0
+  private lastGestureY = 0
   private comboCount = 0
   private lastSliceAt = 0
   private comboText: string | null = null
@@ -347,6 +350,7 @@ export class FruitGame {
     this.overReason = ''
     this.pointer = this.emptyBlade()
     this.gesture = this.emptyBlade()
+    this.lastGestureAt = 0
     this.hudDirty = true
     this.pushHud(true)
   }
@@ -483,8 +487,8 @@ export class FruitGame {
     const hand = this.tracker.getLastHand()
     const version = this.tracker.getHandVersion()
     if (hand && version !== this.lastHandVersion) {
-      const x = mapComfortZone(1 - hand.tipX) * this.width
-      const y = mapComfortZone(hand.tipY) * this.height
+      const x = mapComfortX(1 - hand.tipX) * this.width
+      const y = mapComfortY(hand.tipY) * this.height
       this.handBlade.observe(x, y, now)
       this.lastHandVersion = version
     }
@@ -492,20 +496,66 @@ export class FruitGame {
     const sample = this.handBlade.sample(now)
     if (!sample) {
       if (this.gesture.active) {
+        this.lastGestureAt = now
+        this.lastGestureX = this.gesture.x
+        this.lastGestureY = this.gesture.y
         this.gesture.active = false
         this.endComboIfIdle()
       }
       return
     }
 
-    this.gesture.px = this.gesture.active ? this.gesture.x : sample.x
-    this.gesture.py = this.gesture.active ? this.gesture.y : sample.y
-    this.gesture.x = sample.x
-    this.gesture.y = sample.y
-    this.gesture.speed = Math.hypot(sample.vx, sample.vy)
+    const fromX = this.gesture.active ? this.gesture.x : this.lastGestureX
+    const fromY = this.gesture.active ? this.gesture.y : this.lastGestureY
+    const gap = this.lastGestureAt > 0 ? now - this.lastGestureAt : 0
+    const jump = Math.hypot(sample.x - fromX, sample.y - fromY)
+    const canBridge =
+      this.lastGestureAt > 0 &&
+      gap <= 260 &&
+      jump <= this.width * 0.75 &&
+      (!this.gesture.active || jump > 28)
+
+    if (canBridge) {
+      this.bridgeGesture(fromX, fromY, sample.x, sample.y, now)
+    } else {
+      this.gesture.px = this.gesture.active ? this.gesture.x : sample.x
+      this.gesture.py = this.gesture.active ? this.gesture.y : sample.y
+      this.gesture.x = sample.x
+      this.gesture.y = sample.y
+      this.gesture.speed = Math.hypot(sample.vx, sample.vy)
+      this.gesture.active = true
+      this.pushTrail(this.gesture, now)
+      this.sliceAlong(this.gesture, now, true)
+    }
+
+    this.lastGestureAt = now
+    this.lastGestureX = this.gesture.x
+    this.lastGestureY = this.gesture.y
+  }
+
+  private bridgeGesture(fromX: number, fromY: number, toX: number, toY: number, now: number): void {
+    const dist = Math.hypot(toX - fromX, toY - fromY)
+    const steps = Math.max(2, Math.ceil(dist / 22))
+    const cx = (fromX + toX) / 2
+    const cy = (fromY + toY) / 2 - Math.min(18, dist * 0.04)
     this.gesture.active = true
-    this.pushTrail(this.gesture, now)
-    this.sliceAlong(this.gesture, now, true)
+    this.gesture.px = fromX
+    this.gesture.py = fromY
+    this.gesture.x = fromX
+    this.gesture.y = fromY
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps
+      const u = 1 - t
+      const x = u * u * fromX + 2 * u * t * cx + t * t * toX
+      const y = u * u * fromY + 2 * u * t * cy + t * t * toY
+      this.gesture.px = this.gesture.x
+      this.gesture.py = this.gesture.y
+      this.gesture.x = x
+      this.gesture.y = y
+      this.gesture.speed = dist / 0.016
+      this.pushTrail(this.gesture, now)
+      this.sliceAlong(this.gesture, now, true)
+    }
   }
 
   private consumePointerPath(now: number): void {
@@ -530,7 +580,7 @@ export class FruitGame {
     if (!last || Math.hypot(blade.x - last.x, blade.y - last.y) > 1.5) {
       blade.trail.push({ x: blade.x, y: blade.y, t: now, speed: blade.speed })
     }
-    blade.trail = blade.trail.filter((point) => now - point.t < 180)
+    blade.trail = blade.trail.filter((point) => now - point.t < 320)
   }
 
   private updatePlay(dt: number, now: number): void {
@@ -635,8 +685,8 @@ export class FruitGame {
       floater.life -= dt
     }
     this.floaters = this.floaters.filter((floater) => floater.life > 0)
-    this.pointer.trail = this.pointer.trail.filter((point) => now - point.t < 180)
-    this.gesture.trail = this.gesture.trail.filter((point) => now - point.t < 180)
+    this.pointer.trail = this.pointer.trail.filter((point) => now - point.t < 320)
+    this.gesture.trail = this.gesture.trail.filter((point) => now - point.t < 320)
   }
 
   private nextSpawnDelay(): number {
@@ -1163,8 +1213,23 @@ export class FruitGame {
       ctx.restore()
     }
 
+    this.drawComfortZone(ctx, width, height)
+
     const hand = this.tracker.getLastHand()
     if (hand) this.drawSkeleton(ctx, hand, width, height)
+  }
+
+  private drawComfortZone(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+    const x = COMFORT_ZONE.x0 * width
+    const y = COMFORT_ZONE.y0 * height
+    const w = (COMFORT_ZONE.x1 - COMFORT_ZONE.x0) * width
+    const h = (COMFORT_ZONE.y1 - COMFORT_ZONE.y0) * height
+    ctx.save()
+    ctx.strokeStyle = 'rgba(255, 224, 138, 0.72)'
+    ctx.lineWidth = 1.25
+    ctx.setLineDash([4, 3])
+    ctx.strokeRect(x, y, w, h)
+    ctx.restore()
   }
 
   private drawSkeleton(
