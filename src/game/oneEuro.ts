@@ -62,6 +62,7 @@ export class OneEuroFilter {
 }
 
 const GRACE_MS = 260
+const PREDICT_HORIZON_MS = 36
 
 export class BladeSmoother {
   private readonly fx = new OneEuroFilter(1.8, 0.09, 1.0)
@@ -92,24 +93,47 @@ export class BladeSmoother {
     this.active = true
   }
 
+  /** Last real smoothed landmark. Collision must use this, never a predicted point. */
   sample(now: number): { x: number; y: number; vx: number; vy: number; predicted: boolean } | null {
+    if (!this.active) return null
+    if (now - this.lastSeen > GRACE_MS) {
+      this.reset()
+      return null
+    }
+    return { x: this.x, y: this.y, vx: this.vx, vy: this.vy, predicted: false }
+  }
+
+  /** Short visual lead only. Never used for slice collision. */
+  visualSample(
+    now: number,
+    width: number,
+    height: number,
+  ): { x: number; y: number; vx: number; vy: number; predicted: boolean } | null {
     if (!this.active) return null
     const gap = now - this.lastSeen
     if (gap > GRACE_MS) {
       this.reset()
       return null
     }
-    if (gap <= 0) {
-      return { x: this.x, y: this.y, vx: this.vx, vy: this.vy, predicted: false }
+    const horizon = Math.min(Math.max(0, gap), PREDICT_HORIZON_MS)
+    let x = this.x
+    let y = this.y
+    let vx = this.vx
+    let vy = this.vy
+    if (horizon > 0) {
+      const dt = horizon / 1000
+      const damp = Math.exp(-horizon / 180)
+      x = this.x + this.vx * dt * damp
+      y = this.y + this.vy * dt * damp
+      vx = this.vx * damp
+      vy = this.vy * damp
     }
-    const dt = gap / 1000
-    const damp = Math.exp(-gap / 180)
     return {
-      x: this.x + this.vx * dt * damp,
-      y: this.y + this.vy * dt * damp,
-      vx: this.vx * damp,
-      vy: this.vy * damp,
-      predicted: true,
+      x: clampPoint(x, width),
+      y: clampPoint(y, height),
+      vx,
+      vy,
+      predicted: horizon > 0,
     }
   }
 
@@ -153,4 +177,10 @@ export function mapComfortX(normalized: number): number {
  */
 export function mapComfortY(normalized: number): number {
   return mapRange(normalized, COMFORT_ZONE.y0, COMFORT_ZONE.y1)
+}
+
+function clampPoint(value: number, size: number): number {
+  if (value < 0) return 0
+  if (value > size) return size
+  return value
 }

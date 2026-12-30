@@ -106,6 +106,12 @@ export class HandTracker {
   private detectCanvas: HTMLCanvasElement | null = null
   private detectCtx: CanvasRenderingContext2D | null = null
   private handVersion = 0
+  private worker: Worker | null = null
+  private workerReady = false
+  private workerBusy = false
+  private workerDetectId = 0
+  private dtInfer = 0
+  private minDetectInterval = 32
   status: CameraStatus = 'idle'
   message = '未开启摄像头，可用鼠标或触控游玩'
 
@@ -137,27 +143,77 @@ export class HandTracker {
   }
 
   detect(now: number): { fresh: boolean; hand: TrackedHand | null } {
+    if (this.workerReady) {
+      void this.detectWithWorker(now)
+      return { fresh: false, hand: this.lastHand }
+    }
+    return this.detectOnMain(now)
+  }
+
+  private detectOnMain(now: number): { fresh: boolean; hand: TrackedHand | null } {
     const video = this.video
     const landmarker = this.landmarker
     if (!video || !landmarker || video.readyState < 2) return { fresh: false, hand: this.lastHand }
     if (video.currentTime === this.lastVideoTime) return { fresh: false, hand: this.lastHand }
-    if (now - this.lastDetectAt < 32) return { fresh: false, hand: this.lastHand }
+    if (now - this.lastDetectAt < this.minDetectInterval) return { fresh: false, hand: this.lastHand }
     this.lastVideoTime = video.currentTime
     this.lastDetectAt = now
 
-    let timestamp = now
-    if (timestamp <= this.lastTimestamp) timestamp = this.lastTimestamp + 1
-    this.lastTimestamp = timestamp
-
+    const timestamp = this.nextTimestamp(now)
     const source = this.compactFrame(video)
+    const started = performance.now()
     let result: HandLandmarkerResult
     try {
       result = landmarker.detectForVideo(source, timestamp)
     } catch {
       return { fresh: false, hand: this.lastHand }
     }
+    this.noteInference(performance.now() - started)
+    this.applyLandmarks(result.landmarks[0] ?? null)
+    return { fresh: true, hand: this.lastHand }
+  }
 
-    const hand = result.landmarks[0]
+  private async detectWithWorker(now: number): Promise<void> {
+    const video = this.video
+    const worker = this.worker
+    if (!video || !worker || !this.workerReady || this.workerBusy || video.readyState < 2) return
+    if (video.currentTime === this.lastVideoTime) return
+    if (now - this.lastDetectAt < 16) return
+    this.lastVideoTime = video.currentTime
+    this.lastDetectAt = now
+    this.workerBusy = true
+    const timestamp = this.nextTimestamp(now)
+    const source = this.compactFrame(video)
+    try {
+      const bitmap = await createImageBitmap(source)
+      if (!this.workerReady || this.worker !== worker) {
+        bitmap.close()
+        this.workerBusy = false
+        return
+      }
+      const id = ++this.workerDetectId
+      worker.postMessage({ type: 'detect', id, timestamp, bitmap }, [bitmap])
+    } catch {
+      this.workerBusy = false
+    }
+  }
+
+  private nextTimestamp(now: number): number {
+    let timestamp = now
+    if (timestamp <= this.lastTimestamp) timestamp = this.lastTimestamp + 1
+    this.lastTimestamp = timestamp
+    return timestamp
+  }
+
+  private noteInference(dtInfer: number): void {
+    this.dtInfer = dtInfer
+    // Keep a render frame free when inference itself is heavy.
+    this.minDetectInterval = Math.min(84, Math.max(32, this.dtInfer + 12))
+  }
+
+  private applyLandmarks(
+    hand: Array<{ x: number; y: number; z: number; visibility?: number; presence?: number }> | null,
+  ): void {
     const tip = hand ? resolveBladeTip(hand) : null
     if (!hand || !tip) {
       this.lastHand = null
@@ -166,7 +222,7 @@ export class HandTracker {
         this.message = '未检测到手，请把手伸进画面；也可继续用鼠标或触控'
       }
       this.handVersion += 1
-      return { fresh: true, hand: null }
+      return
     }
 
     this.status = 'tracking'
@@ -177,7 +233,6 @@ export class HandTracker {
       tipY: tip.y,
     }
     this.handVersion += 1
-    return { fresh: true, hand: this.lastHand }
   }
 
   getLastHand(): TrackedHand | null {
@@ -199,6 +254,7 @@ export class HandTracker {
     if (this.video) {
       this.video.srcObject = null
     }
+    this.stopWorker()
     try {
       this.landmarker?.close()
     } catch {
@@ -248,17 +304,90 @@ export class HandTracker {
       // Autoplay can fail until a gesture; detection simply waits for frames.
     }
 
-    const landmarker = await this.createLandmarker()
-    if (!landmarker) {
-      this.status = 'error'
-      this.message = '手势模型加载失败，可用鼠标或触控游玩'
-      return this.status
+    const workerStarted = await this.startWorker()
+    if (!workerStarted) {
+      const landmarker = await this.createLandmarker()
+      if (!landmarker) {
+        this.status = 'error'
+        this.message = '手势模型加载失败，可用鼠标或触控游玩'
+        return this.status
+      }
+      this.landmarker = landmarker
     }
-    this.landmarker = landmarker
     this.status = 'no-hand'
     this.message = '摄像头已开启，请把手伸进画面'
     this.startSampling()
     return this.status
+  }
+
+  private startWorker(): Promise<boolean> {
+    if (typeof Worker === 'undefined' || typeof createImageBitmap !== 'function') {
+      return Promise.resolve(false)
+    }
+    this.stopWorker()
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timer)
+        if (!ok) this.stopWorker()
+        resolve(ok)
+      }
+      const timer = window.setTimeout(() => finish(false), 12000)
+      try {
+        const worker = new Worker(new URL('./handWorker.ts', import.meta.url), { type: 'module' })
+        this.worker = worker
+        worker.onmessage = (event: MessageEvent<{ type: string; id?: number; landmarks?: Array<{ x: number; y: number; z: number; visibility?: number }> | null }>) => {
+          const data = event.data
+          if (data.type === 'ready') {
+            this.workerReady = true
+            finish(true)
+            return
+          }
+          if (data.type === 'init-failed') {
+            finish(false)
+            return
+          }
+          if (data.type === 'result') {
+            this.workerBusy = false
+            if (data.id !== this.workerDetectId) return
+            this.applyLandmarks(data.landmarks ?? null)
+          }
+        }
+        worker.onerror = () => {
+          this.workerBusy = false
+          if (!this.workerReady) {
+            finish(false)
+            return
+          }
+          this.stopWorker()
+          void this.createLandmarker().then((landmarker) => {
+            if (landmarker && !this.landmarker) this.landmarker = landmarker
+          })
+        }
+        worker.postMessage({
+          type: 'init',
+          wasmSources: WASM_SOURCES.map((source) => new URL(source, window.location.href).href),
+          modelSources: MODEL_SOURCES.map((source) => new URL(source, window.location.href).href),
+        })
+      } catch {
+        finish(false)
+      }
+    })
+  }
+
+  private stopWorker(): void {
+    this.workerReady = false
+    this.workerBusy = false
+    if (!this.worker) return
+    try {
+      this.worker.postMessage({ type: 'close' })
+    } catch {
+      // The worker may already be gone.
+    }
+    this.worker.terminate()
+    this.worker = null
   }
 
   private scheduleSample(): void {

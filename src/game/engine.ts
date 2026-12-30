@@ -232,9 +232,13 @@ export class FruitGame {
   private pointerPath: PathPoint[] = []
   private bombSprite: HTMLCanvasElement | null = null
   private lastHandVersion = -1
-  private lastGestureAt = 0
-  private lastGestureX = 0
-  private lastGestureY = 0
+  private lastRealHandDetectedAt = 0
+  private lastRealX = 0
+  private lastRealY = 0
+  private hasRealPoint = false
+  private notice: string | null = null
+  private noticeKey = 0
+  private noticeUntil = 0
   private fruitsSliced = 0
   private maxCombo = 0
   private newBest = false
@@ -302,6 +306,11 @@ export class FruitGame {
     await this.audio.unlock()
     const status = await this.tracker.start(this.video)
     if (status === 'no-hand' || status === 'tracking') this.pip = true
+    if (this.screen !== 'menu' && (status === 'denied' || status === 'unavailable' || status === 'error')) {
+      this.notice = this.tracker.message
+      this.noticeKey += 1
+      this.noticeUntil = performance.now() + 3000
+    }
     this.hudDirty = true
     this.pushHud(true)
   }
@@ -326,7 +335,8 @@ export class FruitGame {
       this.pip = false
       this.gesture = this.emptyBlade()
       this.handBlade.reset()
-      this.lastGestureAt = 0
+      this.lastRealHandDetectedAt = 0
+      this.hasRealPoint = false
       this.hudDirty = true
       this.pushHud(true)
       return
@@ -373,7 +383,8 @@ export class FruitGame {
     this.overReason = ''
     this.pointer = this.emptyBlade()
     this.gesture = this.emptyBlade()
-    this.lastGestureAt = 0
+    this.lastRealHandDetectedAt = 0
+    this.hasRealPoint = false
     this.hudDirty = true
     this.pushHud(true)
   }
@@ -387,7 +398,8 @@ export class FruitGame {
     } else if (this.screen === 'paused') {
       this.screen = 'playing'
       this.lastNow = performance.now()
-      this.lastGestureAt = 0
+      this.lastRealHandDetectedAt = 0
+      this.hasRealPoint = false
       this.gesture = this.emptyBlade()
       this.handBlade.reset()
     } else {
@@ -516,70 +528,105 @@ export class FruitGame {
       this.hudDirty = true
     }
 
+    if (this.notice && now > this.noticeUntil) {
+      this.notice = null
+      this.hudDirty = true
+    }
+
     if (this.hudDirty || now - this.lastHudPush > 120) this.pushHud(false)
   }
 
   private updateGesture(now: number): void {
     const status = this.tracker.status
     if (status !== 'tracking' && status !== 'no-hand') {
-      if (this.gesture.active) {
-        this.gesture.active = false
-        this.handBlade.reset()
-      }
+      if (this.gesture.active || this.hasRealPoint) this.clearGestureStroke()
       return
     }
 
     const hand = this.tracker.getLastHand()
     const version = this.tracker.getHandVersion()
-    if (hand && version !== this.lastHandVersion) {
-      const x = mapComfortX(1 - hand.tipX) * this.width
-      const y = mapComfortY(hand.tipY) * this.height
-      this.handBlade.observe(x, y, now)
+    if (version !== this.lastHandVersion) {
       this.lastHandVersion = version
+      if (hand) {
+        const x = clamp(mapComfortX(1 - hand.tipX) * this.width, 0, this.width)
+        const y = clamp(mapComfortY(hand.tipY) * this.height, 0, this.height)
+        this.handBlade.observe(x, y, now)
+        const real = this.handBlade.sample(now)
+        if (real) this.applyRealGesture(real.x, real.y, real.vx, real.vy, now)
+        return
+      }
     }
 
-    const sample = this.handBlade.sample(now)
-    if (!sample) {
-      if (this.gesture.active) {
-        this.lastGestureAt = now
-        this.lastGestureX = this.gesture.x
-        this.lastGestureY = this.gesture.y
-        this.gesture.active = false
-        this.endComboIfIdle()
-      }
+    if (this.lastRealHandDetectedAt > 0 && now - this.lastRealHandDetectedAt > 260) {
+      this.clearGestureStroke()
       return
     }
 
-    const fromX = this.gesture.active ? this.gesture.x : this.lastGestureX
-    const fromY = this.gesture.active ? this.gesture.y : this.lastGestureY
-    const gap = this.lastGestureAt > 0 ? now - this.lastGestureAt : 0
-    const jump = Math.hypot(sample.x - fromX, sample.y - fromY)
-    const canBridge =
-      this.lastGestureAt > 0 &&
-      gap <= 260 &&
-      jump <= this.width * 0.75 &&
-      (!this.gesture.active || jump > 28)
+    const visual = this.handBlade.visualSample(now, this.width, this.height)
+    if (!visual || !this.gesture.active) return
+    this.gesture.px = this.gesture.x
+    this.gesture.py = this.gesture.y
+    this.gesture.x = visual.x
+    this.gesture.y = visual.y
+    this.gesture.speed = Math.hypot(visual.vx, visual.vy)
+    this.pushTrail(this.gesture, now)
+  }
 
-    if (canBridge) {
-      this.bridgeGesture(fromX, fromY, sample.x, sample.y, now)
+  private applyRealGesture(x: number, y: number, vx: number, vy: number, now: number): void {
+    const gap = this.lastRealHandDetectedAt > 0 ? now - this.lastRealHandDetectedAt : Number.POSITIVE_INFINITY
+    const fromX = this.hasRealPoint ? this.lastRealX : x
+    const fromY = this.hasRealPoint ? this.lastRealY : y
+    const jump = Math.hypot(x - fromX, y - fromY)
+    const withinBridge = this.hasRealPoint && gap <= 260 && jump <= this.width * 0.75
+
+    if (!withinBridge) {
+      this.gesture.trail = []
+      this.gesture.px = x
+      this.gesture.py = y
+      this.gesture.x = x
+      this.gesture.y = y
+      this.gesture.speed = Math.hypot(vx, vy)
+      this.gesture.active = true
+      this.pushTrail(this.gesture, now)
+    } else if (!this.gesture.active || jump > 28) {
+      this.bridgeGesture(fromX, fromY, x, y, now)
     } else {
-      this.gesture.px = this.gesture.active ? this.gesture.x : sample.x
-      this.gesture.py = this.gesture.active ? this.gesture.y : sample.y
-      this.gesture.x = sample.x
-      this.gesture.y = sample.y
-      this.gesture.speed = Math.hypot(sample.vx, sample.vy)
+      this.gesture.px = fromX
+      this.gesture.py = fromY
+      this.gesture.x = x
+      this.gesture.y = y
+      this.gesture.speed = Math.hypot(vx, vy)
       this.gesture.active = true
       this.pushTrail(this.gesture, now)
       this.sliceAlong(this.gesture, now, true)
     }
 
-    this.lastGestureAt = now
-    this.lastGestureX = this.gesture.x
-    this.lastGestureY = this.gesture.y
+    this.lastRealHandDetectedAt = now
+    this.lastRealX = x
+    this.lastRealY = y
+    this.hasRealPoint = true
+  }
+
+  private clearGestureStroke(): void {
+    this.gesture.active = false
+    this.gesture.trail = []
+    this.handBlade.reset()
+    this.hasRealPoint = false
+    this.endComboIfIdle()
   }
 
   private bridgeGesture(fromX: number, fromY: number, toX: number, toY: number, now: number): void {
     const dist = Math.hypot(toX - fromX, toY - fromY)
+    if (dist > this.width * 0.75) {
+      this.gesture.trail = []
+      this.gesture.px = toX
+      this.gesture.py = toY
+      this.gesture.x = toX
+      this.gesture.y = toY
+      this.gesture.active = true
+      this.pushTrail(this.gesture, now)
+      return
+    }
     const steps = Math.max(2, Math.ceil(dist / 22))
     const cx = (fromX + toX) / 2
     const cy = (fromY + toY) / 2 - Math.min(18, dist * 0.04)
@@ -899,7 +946,7 @@ export class FruitGame {
       this.score += bonus
       this.comboText = `${this.comboCount} 连切! +${bonus}`
       this.comboKey += 1
-      this.comboUntil = now + 900
+      this.comboUntil = now + 1300
       this.hitStop = 0.04
       this.audio.combo(this.comboCount)
       this.floaters.push({
@@ -1108,7 +1155,8 @@ export class FruitGame {
         const len = Math.hypot(dx, dy) || 1
         const age = i / (samples.length - 1)
         const speedBoost = clamp(point.speed / 1800, 0.4, 1.35)
-        const half = (1.2 + age * 7.5) * widthScale * speedBoost
+        const tipTaper = age > 0.78 ? 1 - ((age - 0.78) / 0.22) * 0.72 : 1
+        const half = (1.2 + age * 7.5) * widthScale * speedBoost * tipTaper
         const ox = (-dy / len) * half
         const oy = (dx / len) * half
         if (i === 0) ctx.moveTo(point.x + ox, point.y + oy)
@@ -1124,7 +1172,8 @@ export class FruitGame {
         const len = Math.hypot(dx, dy) || 1
         const age = i / (samples.length - 1)
         const speedBoost = clamp(point.speed / 1800, 0.4, 1.35)
-        const half = (1.2 + age * 7.5) * widthScale * speedBoost
+        const tipTaper = age > 0.78 ? 1 - ((age - 0.78) / 0.22) * 0.72 : 1
+        const half = (1.2 + age * 7.5) * widthScale * speedBoost * tipTaper
         const ox = (-dy / len) * half
         const oy = (dx / len) * half
         ctx.lineTo(point.x - ox, point.y - oy)
@@ -1419,6 +1468,8 @@ export class FruitGame {
       comboKey: this.comboKey,
       cameraStatus: status,
       cameraMessage: this.tracker.message,
+      notice: this.notice,
+      noticeKey: this.noticeKey,
       pip: this.pip,
       muted: this.audio.isMuted(),
       overReason: this.overReason,

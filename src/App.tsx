@@ -14,6 +14,8 @@ const INITIAL_HUD: HudState = {
   comboKey: 0,
   cameraStatus: 'idle',
   cameraMessage: '未开启摄像头，可用鼠标或触控游玩',
+  notice: null,
+  noticeKey: 0,
   pip: false,
   muted: false,
   overReason: '',
@@ -208,8 +210,14 @@ export default function App() {
       )}
 
       {hud.comboText && hud.screen === 'playing' ? (
-        <div key={hud.comboKey} className="combo-callout">
+        <div key={`combo-${hud.comboKey}`} className="combo-callout">
           {hud.comboText}
+        </div>
+      ) : null}
+
+      {hud.notice ? (
+        <div key={`toast-${hud.noticeKey}`} className="toast" role="status">
+          {hud.notice}
         </div>
       ) : null}
 

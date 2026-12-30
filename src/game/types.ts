@@ -31,6 +31,8 @@ export interface HudState {
   comboKey: number
   cameraStatus: CameraStatus
   cameraMessage: string
+  notice: string | null
+  noticeKey: number
   pip: boolean
   muted: boolean
   overReason: string
