@@ -9,6 +9,10 @@ export const FRUIT_KINDS: FruitKind[] = [
   'kiwi',
 ]
 
+export const SPECIAL_FRUIT_KINDS: FruitKind[] = ['goldenApple', 'freezeBanana', 'pomegranate']
+
+export const ALL_FRUIT_KINDS: FruitKind[] = [...FRUIT_KINDS, ...SPECIAL_FRUIT_KINDS]
+
 export const FRUIT_LABEL: Record<FruitKind, string> = {
   watermelon: '西瓜',
   orange: '橙子',
@@ -16,6 +20,9 @@ export const FRUIT_LABEL: Record<FruitKind, string> = {
   pineapple: '菠萝',
   strawberry: '草莓',
   kiwi: '猕猴桃',
+  goldenApple: '黄金苹果',
+  freezeBanana: '寒冰香蕉',
+  pomegranate: '秘传石榴',
 }
 
 export const FRUIT_JUICE: Record<FruitKind, string> = {
@@ -25,6 +32,9 @@ export const FRUIT_JUICE: Record<FruitKind, string> = {
   pineapple: '#ffe08a',
   strawberry: '#ff4d6a',
   kiwi: '#b7e36c',
+  goldenApple: '#ffd56a',
+  freezeBanana: '#9fe7ff',
+  pomegranate: '#ff4d6d',
 }
 
 export const FRUIT_SCALE: Record<FruitKind, number> = {
@@ -34,6 +44,9 @@ export const FRUIT_SCALE: Record<FruitKind, number> = {
   pineapple: 1.02,
   strawberry: 0.84,
   kiwi: 0.9,
+  goldenApple: 0.98,
+  freezeBanana: 1.05,
+  pomegranate: 1.08,
 }
 
 function specular(ctx: CanvasRenderingContext2D, r: number, x = -0.32, y = -0.38): void {
@@ -78,6 +91,15 @@ export function drawFruitBody(ctx: CanvasRenderingContext2D, kind: FruitKind, r:
       break
     case 'kiwi':
       drawKiwi(ctx, r)
+      break
+    case 'goldenApple':
+      drawGoldenApple(ctx, r)
+      break
+    case 'freezeBanana':
+      drawFreezeBanana(ctx, r)
+      break
+    case 'pomegranate':
+      drawPomegranate(ctx, r)
       break
   }
   ctx.restore()
@@ -227,6 +249,100 @@ function drawStrawberry(ctx: CanvasRenderingContext2D, r: number): void {
 }
 
 
+function drawGoldenApple(ctx: CanvasRenderingContext2D, r: number): void {
+  ctx.save()
+  ctx.shadowColor = 'rgba(255, 210, 80, 0.85)'
+  ctx.shadowBlur = r * 0.45
+  shadeSphere(ctx, r, '#fff6c8', '#c98412')
+  ctx.restore()
+  ctx.fillStyle = '#8a5a12'
+  ctx.fillRect(-r * 0.06, -r * 1.02, r * 0.12, r * 0.28)
+  ctx.fillStyle = '#3f9a3a'
+  ctx.beginPath()
+  ctx.ellipse(r * 0.22, -r * 0.86, r * 0.22, r * 0.1, 0.5, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.strokeStyle = 'rgba(255, 236, 170, 0.7)'
+  ctx.lineWidth = r * 0.06
+  ctx.beginPath()
+  ctx.arc(0, 0, r * 0.92, 0, Math.PI * 2)
+  ctx.stroke()
+  specular(ctx, r)
+}
+
+function drawFreezeBanana(ctx: CanvasRenderingContext2D, r: number): void {
+  ctx.save()
+  ctx.rotate(-0.55)
+  ctx.shadowColor = 'rgba(150, 226, 255, 0.75)'
+  ctx.shadowBlur = r * 0.38
+  const g = ctx.createLinearGradient(-r * 0.2, -r, r * 0.2, r)
+  g.addColorStop(0, '#f7feff')
+  g.addColorStop(0.45, '#a6e7ff')
+  g.addColorStop(1, '#4aa0c8')
+  ctx.fillStyle = g
+  ctx.beginPath()
+  ctx.moveTo(-r * 0.18, -r * 0.92)
+  ctx.bezierCurveTo(r * 0.72, -r * 0.78, r * 0.92, r * 0.18, r * 0.22, r * 0.92)
+  ctx.bezierCurveTo(r * 0.02, r * 0.42, r * 0.08, -r * 0.18, -r * 0.18, -r * 0.92)
+  ctx.closePath()
+  ctx.fill()
+  ctx.shadowBlur = 0
+  ctx.fillStyle = '#e8fbff'
+  ctx.beginPath()
+  ctx.ellipse(-r * 0.12, -r * 0.9, r * 0.12, r * 0.1, 0.2, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.fillStyle = '#2d6d88'
+  ctx.beginPath()
+  ctx.ellipse(r * 0.18, r * 0.9, r * 0.11, r * 0.09, 0.3, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.strokeStyle = 'rgba(255,255,255,0.7)'
+  ctx.lineWidth = r * 0.08
+  ctx.beginPath()
+  ctx.moveTo(r * 0.08, -r * 0.55)
+  ctx.quadraticCurveTo(r * 0.42, -r * 0.05, r * 0.16, r * 0.5)
+  ctx.stroke()
+  ctx.fillStyle = 'rgba(240, 252, 255, 0.92)'
+  for (let i = 0; i < 4; i++) {
+    const x = r * 0.08 + (i % 2) * r * 0.16
+    const y = -r * 0.28 + i * r * 0.22
+    ctx.beginPath()
+    ctx.moveTo(x, y - r * 0.08)
+    ctx.lineTo(x + r * 0.04, y)
+    ctx.lineTo(x, y + r * 0.08)
+    ctx.lineTo(x - r * 0.04, y)
+    ctx.closePath()
+    ctx.fill()
+  }
+  ctx.restore()
+}
+
+function drawPomegranate(ctx: CanvasRenderingContext2D, r: number): void {
+  ctx.save()
+  ctx.shadowColor = 'rgba(255, 90, 120, 0.7)'
+  ctx.shadowBlur = r * 0.4
+  shadeSphere(ctx, r, '#ff9aaf', '#9a1034')
+  ctx.restore()
+  ctx.strokeStyle = 'rgba(255, 214, 120, 0.8)'
+  ctx.lineWidth = r * 0.07
+  ctx.beginPath()
+  ctx.arc(0, 0, r * 0.9, 0, Math.PI * 2)
+  ctx.stroke()
+  ctx.fillStyle = '#f0c14a'
+  ctx.beginPath()
+  ctx.moveTo(-r * 0.18, -r * 0.78)
+  ctx.lineTo(0, -r * 1.12)
+  ctx.lineTo(r * 0.18, -r * 0.78)
+  ctx.closePath()
+  ctx.fill()
+  ctx.fillStyle = 'rgba(255, 220, 140, 0.7)'
+  for (let i = 0; i < 10; i++) {
+    const a = (i / 10) * Math.PI * 2
+    ctx.beginPath()
+    ctx.arc(Math.cos(a) * r * 0.38, Math.sin(a) * r * 0.38, r * 0.07, 0, Math.PI * 2)
+    ctx.fill()
+  }
+  specular(ctx, r)
+}
+
 function drawKiwi(ctx: CanvasRenderingContext2D, r: number): void {
   const g = ctx.createRadialGradient(-r * 0.25, -r * 0.2, r * 0.1, 0, 0, r)
   g.addColorStop(0, '#c4a06a')
@@ -292,7 +408,7 @@ function bakeHalf(kind: FruitKind, side: 1 | -1): HTMLCanvasElement {
 export function ensureFruitSprites(): void {
   if (spriteCache) return
   const cache = {} as Record<FruitKind, FruitSprites>
-  for (const kind of FRUIT_KINDS) {
+  for (const kind of ALL_FRUIT_KINDS) {
     cache[kind] = {
       whole: bakeWhole(kind),
       left: bakeHalf(kind, -1),
@@ -332,6 +448,9 @@ const RIND: Record<FruitKind, string> = {
   pineapple: '#e0a428',
   strawberry: '#e0243c',
   kiwi: '#8d6434',
+  goldenApple: '#e0a428',
+  freezeBanana: '#7ec8e6',
+  pomegranate: '#c42348',
 }
 
 const FLESH: Record<FruitKind, string> = {
@@ -341,6 +460,9 @@ const FLESH: Record<FruitKind, string> = {
   pineapple: '#ffe7a3',
   strawberry: '#ffd5db',
   kiwi: '#93c64a',
+  goldenApple: '#ffe7a0',
+  freezeBanana: '#e7fbff',
+  pomegranate: '#ffd0d8',
 }
 
 function drawHalfFlesh(ctx: CanvasRenderingContext2D, kind: FruitKind, r: number): void {

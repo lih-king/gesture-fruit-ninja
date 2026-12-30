@@ -44,7 +44,7 @@ async function createLandmarker(wasmSources: string[], modelSources: string[]): 
               delegate,
             },
             runningMode: 'VIDEO',
-            numHands: 1,
+            numHands: 2,
             minHandDetectionConfidence: 0.2,
             minHandPresenceConfidence: 0.2,
             minTrackingConfidence: 0.18,
@@ -93,10 +93,13 @@ workerScope.onmessage = (event) => {
     result = null
   }
   bitmap.close()
-  const hand = result?.landmarks[0]
+  const hands = (result?.landmarks ?? []).slice(0, 2).map((hand, index) => ({
+    landmarks: hand.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z, visibility: lm.visibility })),
+    handedness: result?.handednesses?.[index]?.[0]?.categoryName ?? '',
+  }))
   workerScope.postMessage({
     type: 'result',
     id: message.id,
-    landmarks: hand ? hand.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z, visibility: lm.visibility })) : null,
+    hands,
   })
 }

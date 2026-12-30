@@ -65,14 +65,25 @@ const GRACE_MS = 260
 const PREDICT_HORIZON_MS = 36
 
 export class BladeSmoother {
-  private readonly fx = new OneEuroFilter(1.8, 0.09, 1.0)
-  private readonly fy = new OneEuroFilter(1.8, 0.09, 1.0)
+  private fx: OneEuroFilter
+  private fy: OneEuroFilter
   private x = 0
   private y = 0
   private vx = 0
   private vy = 0
   private lastSeen = 0
   private active = false
+
+  constructor(beta = 0.09) {
+    this.fx = new OneEuroFilter(1.8, beta, 1.0)
+    this.fy = new OneEuroFilter(1.8, beta, 1.0)
+  }
+
+  setBeta(beta: number): void {
+    this.fx = new OneEuroFilter(1.8, beta, 1.0)
+    this.fy = new OneEuroFilter(1.8, beta, 1.0)
+    this.reset()
+  }
 
   observe(rawX: number, rawY: number, now: number): void {
     const x = this.fx.filter(rawX, now)
@@ -150,13 +161,38 @@ export class BladeSmoother {
   }
 }
 
+export interface ComfortZone {
+  x0: number
+  x1: number
+  y0: number
+  y1: number
+}
+
 /** Active camera region that maps onto the full playfield. */
-export const COMFORT_ZONE = {
+export const COMFORT_ZONE: ComfortZone = {
   x0: 0.16,
   x1: 0.84,
   y0: 0.14,
   y1: 0.68,
-} as const
+}
+
+/** Smaller wrist travel covers the whole playfield. */
+export const HIGH_COMFORT_ZONE: ComfortZone = {
+  x0: 0.24,
+  x1: 0.76,
+  y0: 0.22,
+  y1: 0.58,
+}
+
+let activeZone: ComfortZone = COMFORT_ZONE
+
+export function setComfortSensitivity(high: boolean): void {
+  activeZone = high ? HIGH_COMFORT_ZONE : COMFORT_ZONE
+}
+
+export function getComfortZone(): ComfortZone {
+  return activeZone
+}
 
 function mapRange(normalized: number, start: number, end: number): number {
   const mapped = (normalized - start) / (end - start)
@@ -167,7 +203,7 @@ function mapRange(normalized: number, start: number, end: number): number {
 
 /** Horizontal comfort mapping: camera x 16%–84% covers the full screen width. */
 export function mapComfortX(normalized: number): number {
-  return mapRange(normalized, COMFORT_ZONE.x0, COMFORT_ZONE.x1)
+  return mapRange(normalized, activeZone.x0, activeZone.x1)
 }
 
 /**
@@ -176,7 +212,7 @@ export function mapComfortX(normalized: number): number {
  * the bottom while the wrist is still inside the webcam frame.
  */
 export function mapComfortY(normalized: number): number {
-  return mapRange(normalized, COMFORT_ZONE.y0, COMFORT_ZONE.y1)
+  return mapRange(normalized, activeZone.y0, activeZone.y1)
 }
 
 function clampPoint(value: number, size: number): number {

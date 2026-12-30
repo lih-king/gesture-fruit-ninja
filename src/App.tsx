@@ -12,6 +12,14 @@ const INITIAL_HUD: HudState = {
   timeLeft: 60,
   comboText: null,
   comboKey: 0,
+  combo: 0,
+  sensitivity: 'standard',
+  dualBlade: false,
+  goldLeft: 0,
+  freezeLeft: 0,
+  eggsTriggered: 0,
+  rank: 'B',
+  rankTitle: '见习',
   cameraStatus: 'idle',
   cameraMessage: '未开启摄像头，可用鼠标或触控游玩',
   notice: null,
@@ -123,22 +131,34 @@ export default function App() {
   const best = hud.mode === 'frenzy' ? hud.bestFrenzy : hud.bestClassic
   const inRound = hud.screen === 'playing' || hud.screen === 'paused' || hud.screen === 'over'
   const cameraOn = cameraLive(hud.cameraStatus)
+  const heat = Math.min(1, hud.combo / 6)
+  const highSense = hud.sensitivity === 'high'
 
   return (
-    <div className={`app ${hud.pip ? 'pip-open' : ''} screen-${hud.screen}`}>
+    <div className={`app ${hud.pip ? 'pip-open' : ''} screen-${hud.screen} ${hud.goldLeft > 0 ? 'gold-fever' : ''} ${hud.freezeLeft > 0 ? 'ice-slow' : ''}`}>
       <canvas ref={canvasRef} className="game-canvas" />
       <video ref={videoRef} className="hidden-video" playsInline muted autoPlay />
       <div className="lantern-vignette" aria-hidden="true" />
+      <div className="lantern lantern-left" aria-hidden="true" />
+      <div className="lantern lantern-right" aria-hidden="true" />
 
       {inRound ? (
         <header className="hud">
           <div className="hud-left">
-            <div className="pill score-pill">
-              <span className="fruit-mark" aria-hidden="true">
-                🍉
-              </span>
-              <span className="pill-kicker">得分</span>
-              <strong>{hud.score}</strong>
+            <div className="score-block">
+              <div className="pill score-pill">
+                <span className="fruit-mark" aria-hidden="true">
+                  刃
+                </span>
+                <span className="pill-kicker">得分</span>
+                <strong>{hud.score}</strong>
+              </div>
+              <div className="heat-bar" aria-label={`连切 ${hud.combo}`}>
+                <span className="heat-label">{hud.combo >= 2 ? `${hud.combo} 连` : '连切'}</span>
+                <span className="heat-track">
+                  <span className="heat-fill" style={{ width: `${Math.max(8, heat * 100)}%` }} />
+                </span>
+              </div>
             </div>
             <div className="pill best-pill">最高 {best}</div>
           </div>
@@ -209,6 +229,14 @@ export default function App() {
         </header>
       )}
 
+      {hud.goldLeft > 0 || hud.freezeLeft > 0 || hud.dualBlade ? (
+        <div className="buff-row">
+          {hud.dualBlade ? <span className="buff-chip dual">双刀流</span> : null}
+          {hud.goldLeft > 0 ? <span className="buff-chip gold">黄金狂热 {Math.ceil(hud.goldLeft)}s</span> : null}
+          {hud.freezeLeft > 0 ? <span className="buff-chip ice">寒冰慢放 {Math.ceil(hud.freezeLeft)}s</span> : null}
+        </div>
+      ) : null}
+
       {hud.comboText && hud.screen === 'playing' ? (
         <div key={`combo-${hud.comboKey}`} className="combo-callout">
           {hud.comboText}
@@ -233,11 +261,12 @@ export default function App() {
         <section className="panel menu-panel">
           <div className="title-emblem">
             <p className="eyebrow">夜之果切道场</p>
-            <div className="emblem-seal" aria-hidden="true">
-              切
+            <div className="crest" aria-hidden="true">
+              <span className="crest-ring" />
+              <span className="emblem-seal">切</span>
             </div>
             <h1>手势切水果</h1>
-            <p className="lead">食指即刃，一挥成切</p>
+            <p className="lead">食指即刃，双刀亦可 · 一挥成切</p>
           </div>
 
           <div className="mode-grid">
@@ -246,14 +275,34 @@ export default function App() {
                 <strong>经典模式 · 3 命挑战</strong>
                 <span>三颗心，躲开炸弹，切开飞来的水果</span>
               </span>
-              <em>最高 {hud.bestClassic}</em>
+              <em className="best-badge">最高 {hud.bestClassic}</em>
             </button>
             <button type="button" className="mode-card frenzy" onClick={() => gameRef.current?.startMode('frenzy')}>
               <span className="mode-copy">
                 <strong>60 秒狂欢 · 无炸弹刷分</strong>
                 <span>限时连切，没有炸弹，尽情刷分</span>
               </span>
-              <em>最高 {hud.bestFrenzy}</em>
+              <em className="best-badge">最高 {hud.bestFrenzy}</em>
+            </button>
+          </div>
+
+          <div className="sense-toggle" role="group" aria-label="手势灵敏度">
+            <span className="sense-label">手势灵敏度</span>
+            <button
+              type="button"
+              className={`sense-btn ${highSense ? '' : 'on'}`}
+              onClick={() => gameRef.current?.setSensitivity('standard')}
+              aria-pressed={!highSense}
+            >
+              标准
+            </button>
+            <button
+              type="button"
+              className={`sense-btn ${highSense ? 'on' : ''}`}
+              onClick={() => gameRef.current?.setSensitivity('high')}
+              aria-pressed={highSense}
+            >
+              高灵敏
             </button>
           </div>
 
@@ -269,9 +318,9 @@ export default function App() {
           <p className="camera-note">{hud.cameraMessage}</p>
 
           <ul className="howto">
-            <li>伸出食指，在识别区里挥动切开水果</li>
+            <li>伸出食指挥动切开水果；双手入镜自动双刀流</li>
+            <li>黄金苹果、寒冰香蕉与秘传石榴会触发彩蛋</li>
             <li>没有摄像头时，用鼠标拖动或手指滑动</li>
-            <li>经典模式避开炸弹；狂欢模式只管刷分</li>
           </ul>
         </section>
       ) : null}
@@ -295,7 +344,11 @@ export default function App() {
       {hud.screen === 'over' ? (
         <section className="panel scorecard">
           {hud.newBest ? <div className="best-ribbon">新纪录</div> : null}
-          <p className="eyebrow">{hud.mode === 'frenzy' ? '狂欢结束' : '挑战结束'}</p>
+          <p className="eyebrow">{hud.overReason === '时间到' ? '时间到' : hud.mode === 'frenzy' ? '狂欢结束' : '挑战结束'}</p>
+          <div className={`rank-badge rank-${hud.rank.replace('+', 'plus')}`}>
+            <strong>{hud.rank}</strong>
+            <span>{hud.rankTitle}</span>
+          </div>
           <h2>{hud.overReason || '本局结束'}</h2>
           <p className="final-label">最终得分</p>
           <p className="final-score">{hud.score}</p>
@@ -305,8 +358,8 @@ export default function App() {
               <dd>{hud.maxCombo}</dd>
             </div>
             <div>
-              <dt>切开水果</dt>
-              <dd>{hud.fruitsSliced}</dd>
+              <dt>彩蛋触发</dt>
+              <dd>{hud.eggsTriggered}</dd>
             </div>
             <div>
               <dt>个人最高</dt>

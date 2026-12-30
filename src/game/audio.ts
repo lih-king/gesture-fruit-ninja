@@ -204,6 +204,68 @@ export class GameAudio {
     blast.stop(t + 0.52)
   }
 
+  freeze(): void {
+    const ctx = this.ready()
+    if (!ctx || !this.master) return
+    const t = ctx.currentTime
+    for (const [freq, delay] of [
+      [1318.5, 0],
+      [1760, 0.08],
+      [2093, 0.16],
+    ] as const) {
+      const osc = ctx.createOscillator()
+      osc.type = 'sine'
+      osc.frequency.value = freq
+      const gain = ctx.createGain()
+      gain.gain.setValueAtTime(0.0001, t + delay)
+      gain.gain.exponentialRampToValueAtTime(0.12, t + delay + 0.02)
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + delay + 0.28)
+      osc.connect(gain)
+      gain.connect(this.master)
+      osc.start(t + delay)
+      osc.stop(t + delay + 0.3)
+    }
+  }
+
+  golden(): void {
+    const ctx = this.ready()
+    if (!ctx || !this.master) return
+    const notes = [392, 523.25, 659.25, 783.99, 1046.5]
+    const t0 = ctx.currentTime
+    notes.forEach((freq, index) => {
+      const osc = ctx.createOscillator()
+      osc.type = 'triangle'
+      osc.frequency.value = freq
+      const gain = ctx.createGain()
+      const t = t0 + index * 0.07
+      gain.gain.setValueAtTime(0.0001, t)
+      gain.gain.exponentialRampToValueAtTime(0.14, t + 0.02)
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.22)
+      osc.connect(gain)
+      gain.connect(this.master!)
+      osc.start(t)
+      osc.stop(t + 0.24)
+    })
+  }
+
+  pomegranateHit(hit: number): void {
+    const ctx = this.ready()
+    if (!ctx || !this.master) return
+    const t = ctx.currentTime
+    const osc = ctx.createOscillator()
+    osc.type = 'square'
+    osc.frequency.setValueAtTime(280 + hit * 70, t)
+    osc.frequency.exponentialRampToValueAtTime(160 + hit * 40, t + 0.08)
+    const gain = ctx.createGain()
+    gain.gain.setValueAtTime(0.0001, t)
+    gain.gain.exponentialRampToValueAtTime(0.08, t + 0.01)
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.1)
+    osc.connect(gain)
+    gain.connect(this.master)
+    osc.start(t)
+    osc.stop(t + 0.11)
+  }
+
   dispose(): void {
     this.stopFuse()
     if (this.ctx) {

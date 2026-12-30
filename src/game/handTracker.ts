@@ -41,6 +41,7 @@ export interface TrackedHand {
   landmarks: Array<{ x: number; y: number; z: number }>
   tipX: number
   tipY: number
+  handedness: string
 }
 
 interface LandmarkLike {
@@ -169,7 +170,12 @@ export class HandTracker {
       return { fresh: false, hand: this.lastHand }
     }
     this.noteInference(performance.now() - started)
-    this.applyLandmarks(result.landmarks[0] ?? null)
+    this.applyHands(
+      result.landmarks.slice(0, 2).map((landmarks, index) => ({
+        landmarks,
+        handedness: result.handednesses[index]?.[0]?.categoryName ?? '',
+      })),
+    )
     return { fresh: true, hand: this.lastHand }
   }
 
@@ -211,32 +217,45 @@ export class HandTracker {
     this.minDetectInterval = Math.min(84, Math.max(32, this.dtInfer + 12))
   }
 
-  private applyLandmarks(
-    hand: Array<{ x: number; y: number; z: number; visibility?: number; presence?: number }> | null,
+  private applyHands(
+    hands: Array<{
+      landmarks: Array<{ x: number; y: number; z: number; visibility?: number; presence?: number }>
+      handedness: string
+    }>,
   ): void {
-    const tip = hand ? resolveBladeTip(hand) : null
-    if (!hand || !tip) {
-      this.lastHand = null
+    const tracked: TrackedHand[] = []
+    for (const hand of hands) {
+      const tip = resolveBladeTip(hand.landmarks)
+      if (!tip) continue
+      tracked.push({
+        landmarks: hand.landmarks.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z })),
+        tipX: tip.x,
+        tipY: tip.y,
+        handedness: hand.handedness,
+      })
+    }
+
+    this.lastHands = tracked
+    this.lastHand = tracked[0] ?? null
+    if (tracked.length === 0) {
       if (this.status === 'tracking' || this.status === 'no-hand') {
         this.status = 'no-hand'
         this.message = '未检测到手，请把手伸进画面；也可继续用鼠标或触控'
       }
-      this.handVersion += 1
-      return
-    }
-
-    this.status = 'tracking'
-    this.message = '手势追踪中：移动食指切开水果'
-    this.lastHand = {
-      landmarks: hand.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z })),
-      tipX: tip.x,
-      tipY: tip.y,
+    } else {
+      this.status = 'tracking'
+      this.message =
+        tracked.length > 1 ? '双刀流：两只手的食指各自成刃' : '手势追踪中：移动食指切开水果'
     }
     this.handVersion += 1
   }
 
   getLastHand(): TrackedHand | null {
     return this.lastHand
+  }
+
+  getLastHands(): TrackedHand[] {
+    return this.lastHands
   }
 
   getHandVersion(): number {
@@ -262,6 +281,7 @@ export class HandTracker {
     }
     this.landmarker = null
     this.lastHand = null
+    this.lastHands = []
     this.lastVideoTime = -1
     if (this.status === 'tracking' || this.status === 'no-hand' || this.status === 'starting') {
       this.status = 'idle'
@@ -270,6 +290,7 @@ export class HandTracker {
   }
 
   private lastHand: TrackedHand | null = null
+  private lastHands: TrackedHand[] = []
 
   private async startInternal(video: HTMLVideoElement): Promise<CameraStatus> {
     this.status = 'starting'
@@ -338,7 +359,14 @@ export class HandTracker {
       try {
         const worker = new Worker(new URL('./handWorker.ts', import.meta.url), { type: 'module' })
         this.worker = worker
-        worker.onmessage = (event: MessageEvent<{ type: string; id?: number; landmarks?: Array<{ x: number; y: number; z: number; visibility?: number }> | null }>) => {
+        worker.onmessage = (event: MessageEvent<{
+          type: string
+          id?: number
+          hands?: Array<{
+            landmarks: Array<{ x: number; y: number; z: number; visibility?: number }>
+            handedness: string
+          }>
+        }>) => {
           const data = event.data
           if (data.type === 'ready') {
             this.workerReady = true
@@ -352,7 +380,7 @@ export class HandTracker {
           if (data.type === 'result') {
             this.workerBusy = false
             if (data.id !== this.workerDetectId) return
-            this.applyLandmarks(data.landmarks ?? null)
+            this.applyHands(data.hands ?? [])
           }
         }
         worker.onerror = () => {
@@ -472,7 +500,7 @@ export class HandTracker {
                 delegate,
               },
               runningMode: 'VIDEO',
-              numHands: 1,
+              numHands: 2,
               minHandDetectionConfidence: 0.2,
               minHandPresenceConfidence: 0.2,
               minTrackingConfidence: 0.18,

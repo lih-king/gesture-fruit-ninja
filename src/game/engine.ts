@@ -1,5 +1,6 @@
 import { GameAudio } from './audio'
 import {
+  ALL_FRUIT_KINDS,
   FRUIT_JUICE,
   FRUIT_KINDS,
   FRUIT_SCALE,
@@ -8,12 +9,19 @@ import {
   ensureFruitSprites,
 } from './fruits'
 import { HAND_CONNECTIONS, HandTracker, type TrackedHand } from './handTracker'
-import { BladeSmoother, COMFORT_ZONE, mapComfortX, mapComfortY } from './oneEuro'
-import type { CameraStatus, FruitKind, GameMode, HudState, Screen } from './types'
+import {
+  BladeSmoother,
+  getComfortZone,
+  mapComfortX,
+  mapComfortY,
+  setComfortSensitivity,
+} from './oneEuro'
+import type { CameraStatus, FruitKind, GameMode, HudState, RankId, Screen, Sensitivity } from './types'
 
 const BEST_CLASSIC = 'gesture-fruit-ninja:best:classic'
 const BEST_FRENZY = 'gesture-fruit-ninja:best:frenzy'
 const MUTED_KEY = 'gesture-fruit-ninja:muted'
+const SENSITIVITY_KEY = 'gesture-fruit-ninja:sensitivity'
 
 interface Fruit {
   id: number
@@ -26,6 +34,8 @@ interface Fruit {
   rotation: number
   spin: number
   sliced: boolean
+  hits: number
+  lastHitAt: number
 }
 
 interface Half {
@@ -116,8 +126,30 @@ interface PathPoint {
   t: number
 }
 
-const MAX_PARTICLES = 160
+interface HandSlot {
+  smoother: BladeSmoother
+  blade: Blade
+  lastRealAt: number
+  lastRealX: number
+  lastRealY: number
+  hasReal: boolean
+  seenReal: boolean
+}
+
+type BladeStyle = 'cyan' | 'crimson' | 'gold' | 'fever'
+
+interface Burst {
+  x: number
+  y: number
+  life: number
+  maxLife: number
+  kind: 'star' | 'ring' | 'nova'
+}
+
+const MAX_PARTICLES = 220
 const HIT_MARGIN = 1.15
+const POME_HITS = 5
+const POME_HIT_GAP_MS = 70
 
 function readBest(key: string): number {
   try {
@@ -135,6 +167,22 @@ function writeBest(key: string, value: number): void {
   } catch {
     // Private mode can block storage; the session still plays.
   }
+}
+
+function readSensitivity(): Sensitivity {
+  try {
+    return localStorage.getItem(SENSITIVITY_KEY) === 'high' ? 'high' : 'standard'
+  } catch {
+    return 'standard'
+  }
+}
+
+function rankFor(mode: GameMode, score: number): { rank: RankId; title: string } {
+  const cuts = mode === 'frenzy' ? [20, 40, 70] : [8, 18, 32]
+  if (score >= (cuts[2] ?? 32)) return { rank: 'S+', title: '剑圣' }
+  if (score >= (cuts[1] ?? 18)) return { rank: 'S', title: '宗师' }
+  if (score >= (cuts[0] ?? 8)) return { rank: 'A', title: '达人' }
+  return { rank: 'B', title: '见习' }
 }
 
 function readMuted(): boolean {
@@ -203,7 +251,7 @@ export class FruitGame {
   private readonly ctx: CanvasRenderingContext2D
   private readonly audio = new GameAudio()
   private readonly tracker = new HandTracker()
-  private readonly handBlade = new BladeSmoother()
+  private readonly handSlots: [HandSlot, HandSlot] = [this.makeSlot(), this.makeSlot()]
   private wood: HTMLCanvasElement | null = null
   private raf = 0
   private lastNow = 0
@@ -227,15 +275,21 @@ export class FruitGame {
   private flashes: FlashLine[] = []
   private floaters: Floater[] = []
   private pointer: Blade = this.emptyBlade()
-  private gesture: Blade = this.emptyBlade()
+  private bursts: Burst[] = []
   private pointerDown = false
   private pointerPath: PathPoint[] = []
   private bombSprite: HTMLCanvasElement | null = null
   private lastHandVersion = -1
-  private lastRealHandDetectedAt = 0
-  private lastRealX = 0
-  private lastRealY = 0
-  private hasRealPoint = false
+  private sensitivity: Sensitivity = readSensitivity()
+  private goldUntil = 0
+  private freezeUntil = 0
+  private pomeSlowUntil = 0
+  private feverUntil = 0
+  private speedlineUntil = 0
+  private goldShowerAt = 0
+  private eggsTriggered = 0
+  private rank: RankId = 'B'
+  private rankTitle = '见习'
   private notice: string | null = null
   private noticeKey = 0
   private noticeUntil = 0
@@ -275,6 +329,7 @@ export class FruitGame {
     this.audio.setMuted(readMuted())
     ensureFruitSprites()
     this.bombSprite = this.bakeBomb()
+    this.applySensitivity(this.sensitivity)
     this.resize()
     this.bind()
     this.seedAttract()
@@ -333,10 +388,7 @@ export class FruitGame {
     if (status === 'tracking' || status === 'no-hand') {
       this.tracker.stop()
       this.pip = false
-      this.gesture = this.emptyBlade()
-      this.handBlade.reset()
-      this.lastRealHandDetectedAt = 0
-      this.hasRealPoint = false
+      this.resetHandSlots()
       this.hudDirty = true
       this.pushHud(true)
       return
@@ -382,9 +434,29 @@ export class FruitGame {
     this.flash = 0
     this.overReason = ''
     this.pointer = this.emptyBlade()
-    this.gesture = this.emptyBlade()
-    this.lastRealHandDetectedAt = 0
-    this.hasRealPoint = false
+    this.resetHandSlots()
+    this.goldUntil = 0
+    this.freezeUntil = 0
+    this.pomeSlowUntil = 0
+    this.feverUntil = 0
+    this.speedlineUntil = 0
+    this.goldShowerAt = 0
+    this.eggsTriggered = 0
+    this.rank = 'B'
+    this.rankTitle = '见习'
+    this.bursts = []
+    this.hudDirty = true
+    this.pushHud(true)
+  }
+
+  setSensitivity(sensitivity: Sensitivity): void {
+    this.sensitivity = sensitivity
+    try {
+      localStorage.setItem(SENSITIVITY_KEY, sensitivity)
+    } catch {
+      // Ignore storage failures.
+    }
+    this.applySensitivity(sensitivity)
     this.hudDirty = true
     this.pushHud(true)
   }
@@ -398,10 +470,7 @@ export class FruitGame {
     } else if (this.screen === 'paused') {
       this.screen = 'playing'
       this.lastNow = performance.now()
-      this.lastRealHandDetectedAt = 0
-      this.hasRealPoint = false
-      this.gesture = this.emptyBlade()
-      this.handBlade.reset()
+      this.resetHandSlots()
     } else {
       return
     }
@@ -415,6 +484,11 @@ export class FruitGame {
     this.halves = []
     this.bombs = []
     this.audio.stopFuse()
+    this.goldUntil = 0
+    this.freezeUntil = 0
+    this.pomeSlowUntil = 0
+    this.feverUntil = 0
+    this.speedlineUntil = 0
     this.seedAttract()
     this.hudDirty = true
     this.pushHud(true)
@@ -539,115 +613,196 @@ export class FruitGame {
   private updateGesture(now: number): void {
     const status = this.tracker.status
     if (status !== 'tracking' && status !== 'no-hand') {
-      if (this.gesture.active || this.hasRealPoint) this.clearGestureStroke()
+      for (const slot of this.handSlots) {
+        if (slot.blade.active || slot.hasReal) this.clearSlot(slot)
+      }
       return
     }
 
-    const hand = this.tracker.getLastHand()
     const version = this.tracker.getHandVersion()
     if (version !== this.lastHandVersion) {
       this.lastHandVersion = version
-      if (hand) {
-        const x = clamp(mapComfortX(1 - hand.tipX) * this.width, 0, this.width)
-        const y = clamp(mapComfortY(hand.tipY) * this.height, 0, this.height)
-        this.handBlade.observe(x, y, now)
-        const real = this.handBlade.sample(now)
-        if (real) this.applyRealGesture(real.x, real.y, real.vx, real.vy, now)
-        return
+      this.assignHands(this.tracker.getLastHands(), now)
+    }
+
+    for (const slot of this.handSlots) {
+      if (slot.lastRealAt > 0 && now - slot.lastRealAt > 260) {
+        this.clearSlot(slot)
+        continue
+      }
+      if (slot.seenReal) continue
+      const visual = slot.smoother.visualSample(now, this.width, this.height)
+      if (!visual || !slot.blade.active) continue
+      slot.blade.px = slot.blade.x
+      slot.blade.py = slot.blade.y
+      slot.blade.x = visual.x
+      slot.blade.y = visual.y
+      slot.blade.speed = Math.hypot(visual.vx, visual.vy)
+      this.pushTrail(slot.blade, now)
+    }
+    for (const slot of this.handSlots) slot.seenReal = false
+  }
+
+  private assignHands(hands: TrackedHand[], now: number): void {
+    const tips = hands.map((hand) => ({
+      x: clamp(mapComfortX(1 - hand.tipX) * this.width, 0, this.width),
+      y: clamp(mapComfortY(hand.tipY) * this.height, 0, this.height),
+    }))
+    const used = new Set<number>()
+    const assigned: Array<{ x: number; y: number } | null> = [null, null]
+
+    for (let slotIndex = 0; slotIndex < 2; slotIndex++) {
+      const slot = this.handSlots[slotIndex]
+      if (!slot?.hasReal) continue
+      let best = -1
+      let bestDist = Number.POSITIVE_INFINITY
+      tips.forEach((tip, tipIndex) => {
+        if (used.has(tipIndex)) return
+        const dist = Math.hypot(tip.x - slot.lastRealX, tip.y - slot.lastRealY)
+        if (dist < bestDist) {
+          bestDist = dist
+          best = tipIndex
+        }
+      })
+      if (best >= 0 && (bestDist < this.width * 0.55 || tips.length === 1)) {
+        assigned[slotIndex] = tips[best] ?? null
+        used.add(best)
       }
     }
 
-    if (this.lastRealHandDetectedAt > 0 && now - this.lastRealHandDetectedAt > 260) {
-      this.clearGestureStroke()
-      return
-    }
+    tips.forEach((tip, tipIndex) => {
+      if (used.has(tipIndex)) return
+      const free = assigned[0] ? 1 : 0
+      if (assigned[free]) return
+      assigned[free] = tip
+      used.add(tipIndex)
+    })
 
-    const visual = this.handBlade.visualSample(now, this.width, this.height)
-    if (!visual || !this.gesture.active) return
-    this.gesture.px = this.gesture.x
-    this.gesture.py = this.gesture.y
-    this.gesture.x = visual.x
-    this.gesture.y = visual.y
-    this.gesture.speed = Math.hypot(visual.vx, visual.vy)
-    this.pushTrail(this.gesture, now)
+    for (let slotIndex = 0; slotIndex < 2; slotIndex++) {
+      const slot = this.handSlots[slotIndex]
+      const tip = assigned[slotIndex]
+      if (!slot || !tip) continue
+      slot.smoother.observe(tip.x, tip.y, now)
+      const real = slot.smoother.sample(now)
+      if (!real) continue
+      this.applyRealGesture(slot, real.x, real.y, real.vx, real.vy, now)
+      slot.seenReal = true
+    }
   }
 
-  private applyRealGesture(x: number, y: number, vx: number, vy: number, now: number): void {
-    const gap = this.lastRealHandDetectedAt > 0 ? now - this.lastRealHandDetectedAt : Number.POSITIVE_INFINITY
-    const fromX = this.hasRealPoint ? this.lastRealX : x
-    const fromY = this.hasRealPoint ? this.lastRealY : y
+  private applyRealGesture(
+    slot: HandSlot,
+    x: number,
+    y: number,
+    vx: number,
+    vy: number,
+    now: number,
+  ): void {
+    const gap = slot.lastRealAt > 0 ? now - slot.lastRealAt : Number.POSITIVE_INFINITY
+    const fromX = slot.hasReal ? slot.lastRealX : x
+    const fromY = slot.hasReal ? slot.lastRealY : y
     const jump = Math.hypot(x - fromX, y - fromY)
-    const withinBridge = this.hasRealPoint && gap <= 260 && jump <= this.width * 0.75
+    const withinBridge = slot.hasReal && gap <= 260 && jump <= this.width * 0.75
 
     if (!withinBridge) {
-      this.gesture.trail = []
-      this.gesture.px = x
-      this.gesture.py = y
-      this.gesture.x = x
-      this.gesture.y = y
-      this.gesture.speed = Math.hypot(vx, vy)
-      this.gesture.active = true
-      this.pushTrail(this.gesture, now)
-    } else if (!this.gesture.active || jump > 28) {
-      this.bridgeGesture(fromX, fromY, x, y, now)
+      slot.blade.trail = []
+      slot.blade.px = x
+      slot.blade.py = y
+      slot.blade.x = x
+      slot.blade.y = y
+      slot.blade.speed = Math.hypot(vx, vy)
+      slot.blade.active = true
+      this.pushTrail(slot.blade, now)
+    } else if (!slot.blade.active || jump > 28) {
+      this.bridgeGesture(slot, fromX, fromY, x, y, now)
     } else {
-      this.gesture.px = fromX
-      this.gesture.py = fromY
-      this.gesture.x = x
-      this.gesture.y = y
-      this.gesture.speed = Math.hypot(vx, vy)
-      this.gesture.active = true
-      this.pushTrail(this.gesture, now)
-      this.sliceAlong(this.gesture, now, true)
+      slot.blade.px = fromX
+      slot.blade.py = fromY
+      slot.blade.x = x
+      slot.blade.y = y
+      slot.blade.speed = Math.hypot(vx, vy)
+      slot.blade.active = true
+      this.pushTrail(slot.blade, now)
+      this.sliceAlong(slot.blade, now, true)
     }
 
-    this.lastRealHandDetectedAt = now
-    this.lastRealX = x
-    this.lastRealY = y
-    this.hasRealPoint = true
+    slot.lastRealAt = now
+    slot.lastRealX = x
+    slot.lastRealY = y
+    slot.hasReal = true
   }
 
-  private clearGestureStroke(): void {
-    this.gesture.active = false
-    this.gesture.trail = []
-    this.handBlade.reset()
-    this.hasRealPoint = false
+  private clearSlot(slot: HandSlot): void {
+    slot.blade.active = false
+    slot.blade.trail = []
+    slot.smoother.reset()
+    slot.hasReal = false
+    slot.seenReal = false
     this.endComboIfIdle()
   }
 
-  private bridgeGesture(fromX: number, fromY: number, toX: number, toY: number, now: number): void {
+  private bridgeGesture(
+    slot: HandSlot,
+    fromX: number,
+    fromY: number,
+    toX: number,
+    toY: number,
+    now: number,
+  ): void {
     const dist = Math.hypot(toX - fromX, toY - fromY)
     if (dist > this.width * 0.75) {
-      this.gesture.trail = []
-      this.gesture.px = toX
-      this.gesture.py = toY
-      this.gesture.x = toX
-      this.gesture.y = toY
-      this.gesture.active = true
-      this.pushTrail(this.gesture, now)
+      slot.blade.trail = []
+      slot.blade.px = toX
+      slot.blade.py = toY
+      slot.blade.x = toX
+      slot.blade.y = toY
+      slot.blade.active = true
+      this.pushTrail(slot.blade, now)
       return
     }
     const steps = Math.max(2, Math.ceil(dist / 22))
     const cx = (fromX + toX) / 2
     const cy = (fromY + toY) / 2 - Math.min(18, dist * 0.04)
-    this.gesture.active = true
-    this.gesture.px = fromX
-    this.gesture.py = fromY
-    this.gesture.x = fromX
-    this.gesture.y = fromY
+    slot.blade.active = true
+    slot.blade.px = fromX
+    slot.blade.py = fromY
+    slot.blade.x = fromX
+    slot.blade.y = fromY
     for (let i = 1; i <= steps; i++) {
       const t = i / steps
       const u = 1 - t
       const x = u * u * fromX + 2 * u * t * cx + t * t * toX
       const y = u * u * fromY + 2 * u * t * cy + t * t * toY
-      this.gesture.px = this.gesture.x
-      this.gesture.py = this.gesture.y
-      this.gesture.x = x
-      this.gesture.y = y
-      this.gesture.speed = dist / 0.016
-      this.pushTrail(this.gesture, now)
-      this.sliceAlong(this.gesture, now, true)
+      slot.blade.px = slot.blade.x
+      slot.blade.py = slot.blade.y
+      slot.blade.x = x
+      slot.blade.y = y
+      slot.blade.speed = dist / 0.016
+      this.pushTrail(slot.blade, now)
+      this.sliceAlong(slot.blade, now, true)
     }
+  }
+
+  private makeSlot(): HandSlot {
+    return {
+      smoother: new BladeSmoother(),
+      blade: this.emptyBlade(),
+      lastRealAt: 0,
+      lastRealX: 0,
+      lastRealY: 0,
+      hasReal: false,
+      seenReal: false,
+    }
+  }
+
+  private resetHandSlots(): void {
+    for (const slot of this.handSlots) this.clearSlot(slot)
+  }
+
+  private applySensitivity(sensitivity: Sensitivity): void {
+    const high = sensitivity === 'high'
+    setComfortSensitivity(high)
+    for (const slot of this.handSlots) slot.smoother.setBeta(high ? 0.22 : 0.09)
   }
 
   private consumePointerPath(now: number): void {
@@ -691,27 +846,34 @@ export class FruitGame {
       this.spawnWave()
       this.spawnTimer = this.nextSpawnDelay()
     }
+    if (now < this.goldUntil && now >= this.goldShowerAt) {
+      this.spawnFruit()
+      if (Math.random() < 0.45) this.spawnFruit()
+      this.goldShowerAt = now + 260
+    }
 
+    const scale = this.physicsScale(now)
+    const step = dt * scale
     const gravity = this.height * 1.28
     for (const fruit of this.fruits) {
-      fruit.vy += gravity * dt
-      fruit.x += fruit.vx * dt
-      fruit.y += fruit.vy * dt
-      fruit.rotation += fruit.spin * dt
+      fruit.vy += gravity * step
+      fruit.x += fruit.vx * step
+      fruit.y += fruit.vy * step
+      fruit.rotation += fruit.spin * step
     }
     for (const bomb of this.bombs) {
-      bomb.vy += gravity * dt
-      bomb.x += bomb.vx * dt
-      bomb.y += bomb.vy * dt
-      bomb.rotation += bomb.spin * dt
-      bomb.fuse += dt
+      bomb.vy += gravity * step
+      bomb.x += bomb.vx * step
+      bomb.y += bomb.vy * step
+      bomb.rotation += bomb.spin * step
+      bomb.fuse += step
       if (Math.random() < 0.7) this.spawnFuseSpark(bomb)
     }
     for (const half of this.halves) {
-      half.vy += gravity * 1.05 * dt
-      half.x += half.vx * dt
-      half.y += half.vy * dt
-      half.rotation += half.spin * dt
+      half.vy += gravity * 1.05 * step
+      half.x += half.vx * step
+      half.y += half.vy * step
+      half.rotation += half.spin * step
       half.life -= dt
     }
 
@@ -720,7 +882,7 @@ export class FruitGame {
     const missed: Fruit[] = []
     this.fruits = this.fruits.filter((fruit) => {
       if (fruit.y - fruit.r > this.height + 8 && fruit.vy > 0) {
-        missed.push(fruit)
+        if (!(fruit.kind === 'pomegranate' && fruit.hits > 0)) missed.push(fruit)
         return false
       }
       return fruit.y < this.height + fruit.r * 3
@@ -742,11 +904,14 @@ export class FruitGame {
       }
     }
 
-    if (this.pointer.speed > 700 || this.gesture.speed > 700) {
-      this.audio.whoosh(Math.max(this.pointer.speed, this.gesture.speed), now)
-    }
+    const bladeSpeed = Math.max(
+      this.pointer.speed,
+      this.handSlots[0].blade.speed,
+      this.handSlots[1].blade.speed,
+    )
+    if (bladeSpeed > 700) this.audio.whoosh(bladeSpeed, now)
 
-    if (now - this.lastSliceAt > 240) this.endComboIfIdle()
+    if (now - this.lastSliceAt > this.comboWindow(now)) this.endComboIfIdle()
   }
 
   private updateAttract(dt: number): void {
@@ -778,7 +943,11 @@ export class FruitGame {
     }
     this.floaters = this.floaters.filter((floater) => floater.life > 0)
     this.pointer.trail = this.pointer.trail.filter((point) => now - point.t < 320)
-    this.gesture.trail = this.gesture.trail.filter((point) => now - point.t < 320)
+    for (const slot of this.handSlots) {
+      slot.blade.trail = slot.blade.trail.filter((point) => now - point.t < 360)
+    }
+    for (const burst of this.bursts) burst.life -= dt
+    this.bursts = this.bursts.filter((burst) => burst.life > 0)
   }
 
   private nextSpawnDelay(): number {
@@ -803,9 +972,16 @@ export class FruitGame {
   }
 
   private spawnFruit(): void {
-    const kind = FRUIT_KINDS[Math.floor(Math.random() * FRUIT_KINDS.length)] ?? 'watermelon'
-    const fruit = this.makeFruit(kind, false)
+    const fruit = this.makeFruit(this.pickFruitKind(), false)
     this.fruits.push(fruit)
+  }
+
+  private pickFruitKind(): FruitKind {
+    const roll = Math.random()
+    if (roll < 0.05) return 'goldenApple'
+    if (roll < 0.1) return 'freezeBanana'
+    if (roll < 0.14) return 'pomegranate'
+    return FRUIT_KINDS[Math.floor(Math.random() * FRUIT_KINDS.length)] ?? 'watermelon'
   }
 
   private spawnBomb(): void {
@@ -832,6 +1008,8 @@ export class FruitGame {
       rotation: Math.random() * Math.PI * 2,
       spin: (Math.random() - 0.5) * 6,
       sliced: false,
+      hits: 0,
+      lastHitAt: 0,
     }
   }
 
@@ -858,7 +1036,7 @@ export class FruitGame {
   }
 
   private seedAttract(): void {
-    this.attract = FRUIT_KINDS.map((kind) => {
+    this.attract = ALL_FRUIT_KINDS.map((kind) => {
       const fruit = this.makeFruit(kind, true)
       fruit.y = this.height * (0.35 + Math.random() * 0.4)
       return fruit
@@ -873,7 +1051,8 @@ export class FruitGame {
     if (this.screen !== 'playing' || !armed || !blade.active) return
     const moved = Math.hypot(blade.x - blade.px, blade.y - blade.py)
     if (moved < 0.8) return
-    if (blade === this.gesture && blade.speed < 70 && moved < 3) return
+    const gestureBlade = this.handSlots.some((slot) => slot.blade === blade)
+    if (gestureBlade && blade.speed < 70 && moved < 3) return
 
     for (const bomb of this.bombs) {
       if (sweptHitsCircle(blade.px, blade.py, blade.x, blade.y, bomb.x, bomb.y, bomb.r * HIT_MARGIN)) {
@@ -887,7 +1066,8 @@ export class FruitGame {
       if (!sweptHitsCircle(blade.px, blade.py, blade.x, blade.y, fruit.x, fruit.y, fruit.r * HIT_MARGIN)) {
         continue
       }
-      this.sliceFruit(fruit, blade, now)
+      if (fruit.kind === 'pomegranate') this.hitPomegranate(fruit, blade, now)
+      else this.sliceFruit(fruit, blade, now)
     }
     this.fruits = this.fruits.filter((fruit) => !fruit.sliced)
   }
@@ -911,13 +1091,103 @@ export class FruitGame {
       y2: fruit.y + Math.sin(angle) * fruit.r * 1.3,
       life: 0.12,
     })
-    this.score += 1
+    const gained = this.scoreMul(now)
+    this.score += gained
     this.fruitsSliced += 1
-    this.floaters.push({ x: fruit.x, y: fruit.y - fruit.r, text: '+1', life: 0.6, color: '#fff4d2' })
+    this.floaters.push({
+      x: fruit.x,
+      y: fruit.y - fruit.r,
+      text: `+${gained}`,
+      life: 0.6,
+      color: now < this.goldUntil ? '#ffe08a' : '#fff4d2',
+    })
     this.audio.slice()
     this.shake = Math.max(this.shake, 0.12)
     this.registerCombo(now, fruit.x, fruit.y)
+    if (fruit.kind === 'goldenApple') this.triggerGold(now, fruit.x, fruit.y)
+    if (fruit.kind === 'freezeBanana') this.triggerFreeze(now, fruit.x, fruit.y)
     this.hudDirty = true
+  }
+
+  private hitPomegranate(fruit: Fruit, blade: Blade, now: number): void {
+    if (now - fruit.lastHitAt < POME_HIT_GAP_MS) return
+    fruit.lastHitAt = now
+    fruit.hits += 1
+    const angle = Math.atan2(blade.y - blade.py, blade.x - blade.px)
+    this.audio.pomegranateHit(fruit.hits)
+    this.spawnJuice(fruit, angle)
+    this.floaters.push({
+      x: fruit.x,
+      y: fruit.y - fruit.r,
+      text: `${fruit.hits}/${POME_HITS}`,
+      life: 0.45,
+      color: '#ffd0d8',
+    })
+    this.registerCombo(now, fruit.x, fruit.y)
+    if (fruit.hits === 1) {
+      this.pomeSlowUntil = now + 900
+      this.eggsTriggered += 1
+      this.announce('秘传石榴 · 连斩中', now, 1100)
+    }
+    if (fruit.hits >= POME_HITS) {
+      fruit.sliced = true
+      this.fruitsSliced += 1
+      const bonus = 15 * this.scoreMul(now)
+      this.score += bonus
+      this.floaters.push({
+        x: fruit.x,
+        y: fruit.y - fruit.r * 1.4,
+        text: `虹彩爆汁 +${bonus}`,
+        life: 0.9,
+        color: '#ffe7a8',
+      })
+      this.bursts.push({ x: fruit.x, y: fruit.y, life: 0.55, maxLife: 0.55, kind: 'nova' })
+      this.spawnRainbowNova(fruit)
+      this.addSplatter(fruit.x, fruit.y, '#ff6b9a')
+      this.shake = Math.max(this.shake, 0.55)
+      this.flash = Math.max(this.flash, 0.28)
+    }
+    this.hudDirty = true
+  }
+
+  private triggerGold(now: number, x: number, y: number): void {
+    this.goldUntil = now + 6000
+    this.goldShowerAt = now
+    this.eggsTriggered += 1
+    this.audio.golden()
+    this.announce('黄金狂热 · 双倍得分 6 秒', now, 1400)
+    this.floaters.push({ x, y: y - 36, text: '黄金狂热', life: 0.9, color: '#ffe08a' })
+    for (let i = 0; i < 3; i++) this.spawnFruit()
+  }
+
+  private triggerFreeze(now: number, x: number, y: number): void {
+    this.freezeUntil = now + 4000
+    this.eggsTriggered += 1
+    this.audio.freeze()
+    this.announce('寒冰慢放 · 4 秒', now, 1400)
+    this.floaters.push({ x, y: y - 36, text: '寒冰慢放', life: 0.9, color: '#b8f0ff' })
+  }
+
+  private announce(text: string, now: number, hold: number): void {
+    this.comboText = text
+    this.comboKey += 1
+    this.comboUntil = now + hold
+    this.hudDirty = true
+  }
+
+  private scoreMul(now: number): number {
+    return now < this.goldUntil ? 2 : 1
+  }
+
+  private physicsScale(now: number): number {
+    let scale = 1
+    if (now < this.freezeUntil) scale = Math.min(scale, 0.45)
+    if (now < this.pomeSlowUntil) scale = Math.min(scale, 0.5)
+    return scale
+  }
+
+  private comboWindow(now: number): number {
+    return now < this.freezeUntil ? 520 : 240
   }
 
   private makeHalf(fruit: Fruit, cutAngle: number, side: 1 | -1, vx: number, vy: number): Half {
@@ -937,31 +1207,50 @@ export class FruitGame {
   }
 
   private registerCombo(now: number, x: number, y: number): void {
-    if (now - this.lastSliceAt <= 240) this.comboCount += 1
+    if (now - this.lastSliceAt <= this.comboWindow(now)) this.comboCount += 1
     else this.comboCount = 1
     this.maxCombo = Math.max(this.maxCombo, this.comboCount)
     this.lastSliceAt = now
-    if (this.comboCount >= 3) {
-      const bonus = this.comboCount
-      this.score += bonus
-      this.comboText = `${this.comboCount} 连切! +${bonus}`
-      this.comboKey += 1
-      this.comboUntil = now + 1300
+    this.hudDirty = true
+    if (this.comboCount < 3) return
+
+    const mul = this.scoreMul(now)
+    let bonus = 3
+    let text = '3 连切! +3'
+    if (this.comboCount === 4) {
+      bonus = 5
+      text = '4 连斩! 无双 +5'
+      this.bursts.push({ x, y, life: 0.38, maxLife: 0.38, kind: 'ring' })
+      this.shake = Math.max(this.shake, 0.42)
+    } else if (this.comboCount >= 5) {
+      bonus = 8
+      text = '神之连切!! +8'
+      this.bursts.push({ x, y, life: 0.42, maxLife: 0.42, kind: 'star' })
       this.hitStop = 0.04
-      this.audio.combo(this.comboCount)
-      this.floaters.push({
-        x,
-        y: y - 24,
-        text: `+${bonus}`,
-        life: 0.7,
-        color: '#ffe08a',
-      })
-      this.hudDirty = true
+      this.feverUntil = now + 780
+      this.speedlineUntil = now + 280
+      this.shake = Math.max(this.shake, 0.5)
+    } else {
+      this.bursts.push({ x, y, life: 0.34, maxLife: 0.34, kind: 'star' })
     }
+    bonus *= mul
+    text = text.replace(/\+\d+/, `+${bonus}`)
+    this.score += bonus
+    this.comboText = text
+    this.comboKey += 1
+    this.comboUntil = now + 1300
+    this.audio.combo(this.comboCount)
+    this.floaters.push({
+      x,
+      y: y - 24,
+      text: `+${bonus}`,
+      life: 0.7,
+      color: '#ffe08a',
+    })
   }
 
   private endComboIfIdle(): void {
-    if (performance.now() - this.lastSliceAt > 240) this.comboCount = 0
+    if (performance.now() - this.lastSliceAt > this.comboWindow(performance.now())) this.comboCount = 0
   }
 
   private explodeBomb(bomb: Bomb): void {
@@ -1004,6 +1293,9 @@ export class FruitGame {
       this.newBest = this.score > 0
       writeBest(BEST_FRENZY, this.score)
     }
+    const ranked = rankFor(this.mode, this.score)
+    this.rank = ranked.rank
+    this.rankTitle = ranked.title
     this.hudDirty = true
     this.pushHud(true)
   }
@@ -1044,6 +1336,26 @@ export class FruitGame {
       gravity: 40,
       kind: 'spark',
     })
+  }
+
+  private spawnRainbowNova(fruit: Fruit): void {
+    const colors = ['#ff5d73', '#ffd36a', '#7dffb0', '#7ad7ff', '#d7a6ff', '#fff4d2']
+    for (let i = 0; i < 48; i++) {
+      const angle = (i / 48) * Math.PI * 2
+      const speed = 160 + Math.random() * 380
+      this.pushParticle({
+        x: fruit.x,
+        y: fruit.y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 0.45 + Math.random() * 0.4,
+        maxLife: 0.85,
+        size: 3.4 + Math.random() * 6,
+        color: colors[i % colors.length] ?? '#fff4d2',
+        gravity: this.height * 0.7,
+        kind: 'juice',
+      })
+    }
   }
 
   private pushParticle(particle: Particle): void {
@@ -1088,6 +1400,7 @@ export class FruitGame {
     const fruits = this.screen === 'menu' ? this.attract : this.fruits
     for (const fruit of fruits) {
       drawWholeFruit(ctx, fruit.kind, fruit.x, fruit.y, fruit.r, fruit.rotation)
+      this.drawSpecialAura(ctx, fruit, now)
     }
     for (const half of this.halves) {
       ctx.globalAlpha = clamp(half.life / 0.4, 0, 1)
@@ -1097,16 +1410,151 @@ export class FruitGame {
     for (const bomb of this.bombs) this.drawBomb(ctx, bomb, now)
 
     this.drawParticles(ctx)
-    this.drawBlade(ctx, this.pointer.trail)
-    this.drawBlade(ctx, this.gesture.trail)
+    this.drawBursts(ctx)
+    this.drawBlade(ctx, this.pointer.trail, this.pointerStyle(now))
+    this.drawBlade(ctx, this.handSlots[0].blade.trail, this.slotStyle(0, now))
+    this.drawBlade(ctx, this.handSlots[1].blade.trail, this.slotStyle(1, now))
     this.drawFlashes(ctx)
     this.drawFloaters(ctx)
+    this.drawSpeedlines(ctx, now)
+    this.drawFreezeVignette(ctx, now)
 
     if (this.flash > 0) {
       ctx.fillStyle = `rgba(255, 236, 210, ${this.flash * 0.72})`
       ctx.fillRect(-20, -20, this.width + 40, this.height + 40)
     }
     ctx.restore()
+  }
+
+  private pointerStyle(now: number): BladeStyle {
+    if (now < this.feverUntil) return 'fever'
+    if (now < this.goldUntil) return 'gold'
+    return 'gold'
+  }
+
+  private slotStyle(index: number, now: number): BladeStyle {
+    if (now < this.feverUntil) return 'fever'
+    if (now < this.goldUntil) return 'gold'
+    return index === 1 ? 'crimson' : 'cyan'
+  }
+
+  private drawSpecialAura(ctx: CanvasRenderingContext2D, fruit: Fruit, now: number): void {
+    if (fruit.kind === 'goldenApple') {
+      ctx.save()
+      ctx.translate(fruit.x, fruit.y)
+      for (let i = 0; i < 5; i++) {
+        const a = now / 280 + (i / 5) * Math.PI * 2
+        const d = fruit.r * 1.28
+        this.drawStar(ctx, Math.cos(a) * d, Math.sin(a) * d, fruit.r * 0.16, '#ffe7a0')
+      }
+      ctx.restore()
+    } else if (fruit.kind === 'freezeBanana') {
+      ctx.save()
+      ctx.strokeStyle = 'rgba(180, 236, 255, 0.55)'
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.arc(fruit.x, fruit.y, fruit.r * 1.18, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.restore()
+    } else if (fruit.kind === 'pomegranate') {
+      ctx.save()
+      ctx.strokeStyle = fruit.hits > 0 ? 'rgba(255, 214, 120, 0.85)' : 'rgba(255, 120, 140, 0.45)'
+      ctx.lineWidth = 2.4
+      ctx.beginPath()
+      ctx.arc(fruit.x, fruit.y, fruit.r * (1.12 + fruit.hits * 0.04), 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.restore()
+    }
+  }
+
+  private drawStar(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, color: string): void {
+    ctx.save()
+    ctx.translate(x, y)
+    ctx.fillStyle = color
+    ctx.beginPath()
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2 - Math.PI / 2
+      const rad = i % 2 === 0 ? r : r * 0.38
+      const px = Math.cos(a) * rad
+      const py = Math.sin(a) * rad
+      if (i === 0) ctx.moveTo(px, py)
+      else ctx.lineTo(px, py)
+    }
+    ctx.closePath()
+    ctx.fill()
+    ctx.restore()
+  }
+
+  private drawBursts(ctx: CanvasRenderingContext2D): void {
+    for (const burst of this.bursts) {
+      const t = 1 - burst.life / burst.maxLife
+      const alpha = clamp(burst.life / burst.maxLife, 0, 1)
+      ctx.save()
+      ctx.translate(burst.x, burst.y)
+      ctx.globalAlpha = alpha
+      if (burst.kind === 'star') {
+        this.drawStar(ctx, 0, 0, 18 + t * 42, '#ffe08a')
+        this.drawStar(ctx, 0, 0, 10 + t * 24, '#fff8e0')
+      } else if (burst.kind === 'ring') {
+        ctx.strokeStyle = `rgba(255, 120, 48, ${0.9 - t * 0.4})`
+        ctx.lineWidth = 8 - t * 5
+        ctx.beginPath()
+        ctx.arc(0, 0, 16 + t * 70, 0, Math.PI * 2)
+        ctx.stroke()
+        ctx.strokeStyle = 'rgba(255, 220, 120, 0.7)'
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        ctx.arc(0, 0, 10 + t * 48, 0, Math.PI * 2)
+        ctx.stroke()
+      } else {
+        const colors = ['#ff5d73', '#ffd36a', '#7dffb0', '#7ad7ff', '#d7a6ff']
+        for (let i = 0; i < 12; i++) {
+          const a = (i / 12) * Math.PI * 2 + t
+          ctx.strokeStyle = colors[i % colors.length] ?? '#fff'
+          ctx.lineWidth = 3
+          ctx.beginPath()
+          ctx.moveTo(Math.cos(a) * 8, Math.sin(a) * 8)
+          ctx.lineTo(Math.cos(a) * (30 + t * 90), Math.sin(a) * (30 + t * 90))
+          ctx.stroke()
+        }
+      }
+      ctx.restore()
+    }
+  }
+
+  private drawSpeedlines(ctx: CanvasRenderingContext2D, now: number): void {
+    if (now >= this.speedlineUntil) return
+    const fade = clamp((this.speedlineUntil - now) / 280, 0, 1)
+    ctx.save()
+    ctx.translate(this.width / 2, this.height / 2)
+    ctx.strokeStyle = `rgba(255, 244, 220, ${0.28 * fade})`
+    ctx.lineWidth = 2
+    const reach = Math.hypot(this.width, this.height) * 0.55
+    for (let i = 0; i < 28; i++) {
+      const a = (i / 28) * Math.PI * 2
+      ctx.beginPath()
+      ctx.moveTo(Math.cos(a) * reach * 0.18, Math.sin(a) * reach * 0.18)
+      ctx.lineTo(Math.cos(a) * reach, Math.sin(a) * reach)
+      ctx.stroke()
+    }
+    ctx.restore()
+  }
+
+  private drawFreezeVignette(ctx: CanvasRenderingContext2D, now: number): void {
+    if (now >= this.freezeUntil) return
+    const fade = clamp((this.freezeUntil - now) / 400, 0.35, 1)
+    const g = ctx.createRadialGradient(
+      this.width / 2,
+      this.height / 2,
+      Math.min(this.width, this.height) * 0.28,
+      this.width / 2,
+      this.height / 2,
+      Math.max(this.width, this.height) * 0.72,
+    )
+    g.addColorStop(0, 'rgba(140, 210, 255, 0)')
+    g.addColorStop(1, `rgba(90, 180, 230, ${0.38 * fade})`)
+    ctx.fillStyle = g
+    ctx.fillRect(0, 0, this.width, this.height)
   }
 
   private drawSplatters(ctx: CanvasRenderingContext2D): void {
@@ -1138,7 +1586,7 @@ export class FruitGame {
     ctx.globalAlpha = 1
   }
 
-  private drawBlade(ctx: CanvasRenderingContext2D, trail: TrailPoint[]): void {
+  private drawBlade(ctx: CanvasRenderingContext2D, trail: TrailPoint[], style: BladeStyle): void {
     if (trail.length < 2) return
     const samples = this.sampleTrail(trail)
     if (samples.length < 2) return
@@ -1183,10 +1631,23 @@ export class FruitGame {
       ctx.fill()
     }
 
+    const palette =
+      style === 'fever'
+        ? ['rgba(255, 120, 180, 0.34)', 'rgba(120, 230, 255, 0.46)', 'rgba(255, 250, 230, 0.95)']
+        : style === 'gold'
+          ? ['rgba(255, 196, 72, 0.38)', 'rgba(255, 220, 120, 0.5)', 'rgba(255, 255, 245, 0.95)']
+          : style === 'crimson'
+            ? ['rgba(255, 92, 72, 0.34)', 'rgba(255, 176, 72, 0.46)', 'rgba(255, 244, 220, 0.94)']
+            : ['rgba(70, 210, 255, 0.32)', 'rgba(90, 230, 255, 0.46)', 'rgba(255, 255, 255, 0.94)']
+
     ctx.save()
-    fillRibbon(2.3, 'rgba(255, 196, 72, 0.28)')
-    fillRibbon(1.45, 'rgba(90, 230, 255, 0.42)')
-    fillRibbon(0.55, 'rgba(255, 255, 255, 0.92)')
+    fillRibbon(2.3, palette[0] ?? 'rgba(255, 196, 72, 0.28)')
+    fillRibbon(1.45, palette[1] ?? 'rgba(90, 230, 255, 0.42)')
+    fillRibbon(0.55, palette[2] ?? 'rgba(255, 255, 255, 0.92)')
+    if (style === 'fever') {
+      const tip = samples[samples.length - 1]
+      if (tip) this.drawStar(ctx, tip.x, tip.y, 7, '#ffd6ea')
+    }
     ctx.restore()
   }
 
@@ -1314,15 +1775,16 @@ export class FruitGame {
 
     this.drawComfortZone(ctx, width, height)
 
-    const hand = this.tracker.getLastHand()
-    if (hand) this.drawSkeleton(ctx, hand, width, height)
+    const hands = this.tracker.getLastHands()
+    hands.forEach((hand, index) => this.drawSkeleton(ctx, hand, width, height, index))
   }
 
   private drawComfortZone(ctx: CanvasRenderingContext2D, width: number, height: number): void {
-    const x = COMFORT_ZONE.x0 * width
-    const y = COMFORT_ZONE.y0 * height
-    const w = (COMFORT_ZONE.x1 - COMFORT_ZONE.x0) * width
-    const h = (COMFORT_ZONE.y1 - COMFORT_ZONE.y0) * height
+    const zone = getComfortZone()
+    const x = zone.x0 * width
+    const y = zone.y0 * height
+    const w = (zone.x1 - zone.x0) * width
+    const h = (zone.y1 - zone.y0) * height
     ctx.save()
     ctx.strokeStyle = 'rgba(255, 224, 138, 0.86)'
     ctx.lineWidth = 1.4
@@ -1336,14 +1798,15 @@ export class FruitGame {
     hand: TrackedHand,
     width: number,
     height: number,
+    index: number,
   ): void {
-    const point = (index: number) => {
-      const lm = hand.landmarks[index]
+    const point = (landmarkIndex: number) => {
+      const lm = hand.landmarks[landmarkIndex]
       if (!lm) return null
       return { x: (1 - lm.x) * width, y: lm.y * height }
     }
     ctx.lineWidth = 2
-    ctx.strokeStyle = 'rgba(122, 240, 255, 0.9)'
+    ctx.strokeStyle = index === 1 ? 'rgba(255, 176, 96, 0.92)' : 'rgba(122, 240, 255, 0.9)'
     for (const [a, b] of HAND_CONNECTIONS) {
       const pa = point(a)
       const pb = point(b)
@@ -1357,7 +1820,7 @@ export class FruitGame {
       const p = point(i)
       if (!p) continue
       ctx.beginPath()
-      ctx.fillStyle = i === 8 ? '#ffe08a' : '#f4fbff'
+      ctx.fillStyle = i === 8 ? (index === 1 ? '#ffb060' : '#ffe08a') : '#f4fbff'
       ctx.arc(p.x, p.y, i === 8 ? 5 : 2.4, 0, Math.PI * 2)
       ctx.fill()
     }
@@ -1456,6 +1919,7 @@ export class FruitGame {
     this.lastHudPush = now
     this.hudDirty = false
     const status: CameraStatus = this.tracker.status
+    const dualBlade = this.handSlots[0].hasReal && this.handSlots[1].hasReal
     this.onHud({
       screen: this.screen,
       mode: this.mode,
@@ -1466,6 +1930,14 @@ export class FruitGame {
       timeLeft: this.timeLeft,
       comboText: this.comboText,
       comboKey: this.comboKey,
+      combo: this.comboCount,
+      sensitivity: this.sensitivity,
+      dualBlade,
+      goldLeft: Math.max(0, (this.goldUntil - now) / 1000),
+      freezeLeft: Math.max(0, (this.freezeUntil - now) / 1000),
+      eggsTriggered: this.eggsTriggered,
+      rank: this.rank,
+      rankTitle: this.rankTitle,
       cameraStatus: status,
       cameraMessage: this.tracker.message,
       notice: this.notice,
