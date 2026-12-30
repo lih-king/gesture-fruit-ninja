@@ -1,6 +1,6 @@
 export type GameMode = 'classic' | 'frenzy'
 
-export type Screen = 'menu' | 'playing' | 'over'
+export type Screen = 'menu' | 'playing' | 'paused' | 'over'
 
 export type FruitKind =
   | 'watermelon'
@@ -35,6 +35,9 @@ export interface HudState {
   muted: boolean
   overReason: string
   flash: number
+  fruitsSliced: number
+  maxCombo: number
+  newBest: boolean
 }
 
 export interface Point {

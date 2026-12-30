@@ -235,6 +235,9 @@ export class FruitGame {
   private lastGestureAt = 0
   private lastGestureX = 0
   private lastGestureY = 0
+  private fruitsSliced = 0
+  private maxCombo = 0
+  private newBest = false
   private comboCount = 0
   private lastSliceAt = 0
   private comboText: string | null = null
@@ -314,6 +317,23 @@ export class FruitGame {
     this.pushHud(true)
   }
 
+  toggleGestureCamera(): void {
+    void this.audio.unlock()
+    const status = this.tracker.status
+    if (status === 'starting') return
+    if (status === 'tracking' || status === 'no-hand') {
+      this.tracker.stop()
+      this.pip = false
+      this.gesture = this.emptyBlade()
+      this.handBlade.reset()
+      this.lastGestureAt = 0
+      this.hudDirty = true
+      this.pushHud(true)
+      return
+    }
+    void this.enableCamera()
+  }
+
   toggleMute(): void {
     const muted = !this.audio.isMuted()
     this.audio.setMuted(muted)
@@ -344,6 +364,9 @@ export class FruitGame {
     this.floaters = []
     this.comboCount = 0
     this.comboText = null
+    this.fruitsSliced = 0
+    this.maxCombo = 0
+    this.newBest = false
     this.hitStop = 0
     this.shake = 0
     this.flash = 0
@@ -351,6 +374,25 @@ export class FruitGame {
     this.pointer = this.emptyBlade()
     this.gesture = this.emptyBlade()
     this.lastGestureAt = 0
+    this.hudDirty = true
+    this.pushHud(true)
+  }
+
+  togglePause(): void {
+    if (this.screen === 'playing') {
+      this.screen = 'paused'
+      this.pointerDown = false
+      this.pointer.active = false
+      this.audio.stopFuse()
+    } else if (this.screen === 'paused') {
+      this.screen = 'playing'
+      this.lastNow = performance.now()
+      this.lastGestureAt = 0
+      this.gesture = this.emptyBlade()
+      this.handBlade.reset()
+    } else {
+      return
+    }
     this.hudDirty = true
     this.pushHud(true)
   }
@@ -400,6 +442,7 @@ export class FruitGame {
   }
 
   private onPointerDown = (event: PointerEvent): void => {
+    if (this.screen === 'paused' || this.screen === 'over') return
     event.preventDefault()
     void this.audio.unlock()
     this.canvas.setPointerCapture(event.pointerId)
@@ -453,13 +496,15 @@ export class FruitGame {
       dt *= 0.18
     }
 
-    this.updateGesture(now)
-    if (this.pointerDown) this.consumePointerPath(now)
+    if (this.screen !== 'paused') {
+      this.updateGesture(now)
+      if (this.pointerDown) this.consumePointerPath(now)
+    }
 
     if (this.screen === 'playing') this.updatePlay(dt, now)
-    else this.updateAttract(dt)
+    else if (this.screen === 'menu') this.updateAttract(dt)
 
-    this.updateFx(dt, now)
+    if (this.screen !== 'paused') this.updateFx(dt, now)
     this.draw(now)
     if (this.pip) this.drawPip()
 
@@ -820,6 +865,7 @@ export class FruitGame {
       life: 0.12,
     })
     this.score += 1
+    this.fruitsSliced += 1
     this.floaters.push({ x: fruit.x, y: fruit.y - fruit.r, text: '+1', life: 0.6, color: '#fff4d2' })
     this.audio.slice()
     this.shake = Math.max(this.shake, 0.12)
@@ -846,6 +892,7 @@ export class FruitGame {
   private registerCombo(now: number, x: number, y: number): void {
     if (now - this.lastSliceAt <= 240) this.comboCount += 1
     else this.comboCount = 1
+    this.maxCombo = Math.max(this.maxCombo, this.comboCount)
     this.lastSliceAt = now
     if (this.comboCount >= 3) {
       const bonus = this.comboCount
@@ -899,12 +946,15 @@ export class FruitGame {
     this.screen = 'over'
     this.overReason = reason
     this.audio.stopFuse()
+    this.newBest = false
     if (this.mode === 'classic' && this.score > this.bestClassic) {
       this.bestClassic = this.score
+      this.newBest = this.score > 0
       writeBest(BEST_CLASSIC, this.score)
     }
     if (this.mode === 'frenzy' && this.score > this.bestFrenzy) {
       this.bestFrenzy = this.score
+      this.newBest = this.score > 0
       writeBest(BEST_FRENZY, this.score)
     }
     this.hudDirty = true
@@ -988,7 +1038,7 @@ export class FruitGame {
 
     this.drawSplatters(ctx)
 
-    const fruits = this.screen === 'playing' || this.screen === 'over' ? this.fruits : this.attract
+    const fruits = this.screen === 'menu' ? this.attract : this.fruits
     for (const fruit of fruits) {
       drawWholeFruit(ctx, fruit.kind, fruit.x, fruit.y, fruit.r, fruit.rotation)
     }
@@ -1225,10 +1275,10 @@ export class FruitGame {
     const w = (COMFORT_ZONE.x1 - COMFORT_ZONE.x0) * width
     const h = (COMFORT_ZONE.y1 - COMFORT_ZONE.y0) * height
     ctx.save()
-    ctx.strokeStyle = 'rgba(255, 224, 138, 0.72)'
-    ctx.lineWidth = 1.25
-    ctx.setLineDash([4, 3])
-    ctx.strokeRect(x, y, w, h)
+    ctx.strokeStyle = 'rgba(255, 224, 138, 0.86)'
+    ctx.lineWidth = 1.4
+    ctx.setLineDash([5, 4])
+    ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1)
     ctx.restore()
   }
 
@@ -1373,6 +1423,9 @@ export class FruitGame {
       muted: this.audio.isMuted(),
       overReason: this.overReason,
       flash: this.flash,
+      fruitsSliced: this.fruitsSliced,
+      maxCombo: this.maxCombo,
+      newBest: this.newBest,
     })
   }
 }
