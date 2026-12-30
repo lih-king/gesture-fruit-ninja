@@ -1,3 +1,18 @@
-# New repo
+# 手势切水果
 
-This repo was created by a Cursor cloud agent.
+浏览器里的街机切水果游戏。可用摄像头追踪食指，也可以随时用鼠标拖动或手机滑动游玩。
+
+## 开发
+
+```bash
+npm install
+npm run dev
+```
+
+## 构建
+
+```bash
+npm run build
+```
+
+摄像头权限被拒绝或设备没有摄像头时，游戏会回退到鼠标和触控，不会中断。

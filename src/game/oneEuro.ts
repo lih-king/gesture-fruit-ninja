@@ -1,0 +1,125 @@
+class LowPass {
+  private hat: number | null = null
+
+  filter(value: number, alpha: number): number {
+    if (this.hat === null) this.hat = value
+    else this.hat = alpha * value + (1 - alpha) * this.hat
+    return this.hat
+  }
+
+  reset(): void {
+    this.hat = null
+  }
+}
+
+function smoothingAlpha(cutoff: number, dt: number): number {
+  const tau = 1 / (2 * Math.PI * cutoff)
+  return 1 / (1 + tau / dt)
+}
+
+/** One-Euro filter: steady when the hand is still, responsive on fast swipes. */
+export class OneEuroFilter {
+  private readonly value = new LowPass()
+  private readonly derivative = new LowPass()
+  private lastTime: number | null = null
+  private lastRaw: number | null = null
+  private readonly minCutoff: number
+  private readonly beta: number
+  private readonly dCutoff: number
+
+  constructor(minCutoff = 1.4, beta = 0.02, dCutoff = 1.0) {
+    this.minCutoff = minCutoff
+    this.beta = beta
+    this.dCutoff = dCutoff
+  }
+
+  filter(raw: number, timestampMs: number): number {
+    if (this.lastTime === null || this.lastRaw === null) {
+      this.lastTime = timestampMs
+      this.lastRaw = raw
+      this.value.filter(raw, 1)
+      this.derivative.filter(0, 1)
+      return raw
+    }
+
+    let dt = (timestampMs - this.lastTime) / 1000
+    if (dt <= 1e-4) dt = 1 / 60
+    this.lastTime = timestampMs
+
+    const dx = (raw - this.lastRaw) / dt
+    this.lastRaw = raw
+    const edx = this.derivative.filter(dx, smoothingAlpha(this.dCutoff, dt))
+    const cutoff = this.minCutoff + this.beta * Math.abs(edx)
+    return this.value.filter(raw, smoothingAlpha(cutoff, dt))
+  }
+
+  reset(): void {
+    this.value.reset()
+    this.derivative.reset()
+    this.lastTime = null
+    this.lastRaw = null
+  }
+}
+
+export class BladeSmoother {
+  private readonly fx = new OneEuroFilter(1.55, 0.028, 1.0)
+  private readonly fy = new OneEuroFilter(1.55, 0.028, 1.0)
+  private x = 0
+  private y = 0
+  private vx = 0
+  private vy = 0
+  private lastSeen = 0
+  private active = false
+
+  observe(rawX: number, rawY: number, now: number): void {
+    const x = this.fx.filter(rawX, now)
+    const y = this.fy.filter(rawY, now)
+    if (this.active) {
+      const dt = Math.max(0.001, (now - this.lastSeen) / 1000)
+      const nvx = (x - this.x) / dt
+      const nvy = (y - this.y) / dt
+      this.vx = this.vx * 0.35 + nvx * 0.65
+      this.vy = this.vy * 0.35 + nvy * 0.65
+    } else {
+      this.vx = 0
+      this.vy = 0
+    }
+    this.x = x
+    this.y = y
+    this.lastSeen = now
+    this.active = true
+  }
+
+  sample(now: number): { x: number; y: number; vx: number; vy: number; predicted: boolean } | null {
+    if (!this.active) return null
+    const gap = now - this.lastSeen
+    if (gap > 120) {
+      this.reset()
+      return null
+    }
+    if (gap <= 0) {
+      return { x: this.x, y: this.y, vx: this.vx, vy: this.vy, predicted: false }
+    }
+    const dt = gap / 1000
+    const damp = Math.exp(-gap / 90)
+    return {
+      x: this.x + this.vx * dt * damp,
+      y: this.y + this.vy * dt * damp,
+      vx: this.vx * damp,
+      vy: this.vy * damp,
+      predicted: true,
+    }
+  }
+
+  reset(): void {
+    this.fx.reset()
+    this.fy.reset()
+    this.active = false
+    this.vx = 0
+    this.vy = 0
+  }
+
+  isActive(): boolean {
+    return this.active
+  }
+}
