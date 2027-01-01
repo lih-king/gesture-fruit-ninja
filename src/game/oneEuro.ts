@@ -155,10 +155,6 @@ export class BladeSmoother {
     this.vx = 0
     this.vy = 0
   }
-
-  isActive(): boolean {
-    return this.active
-  }
 }
 
 export interface ComfortZone {

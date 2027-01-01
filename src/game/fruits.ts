@@ -13,18 +13,6 @@ export const SPECIAL_FRUIT_KINDS: FruitKind[] = ['goldenApple', 'freezeBanana', 
 
 export const ALL_FRUIT_KINDS: FruitKind[] = [...FRUIT_KINDS, ...SPECIAL_FRUIT_KINDS]
 
-export const FRUIT_LABEL: Record<FruitKind, string> = {
-  watermelon: '西瓜',
-  orange: '橙子',
-  apple: '苹果',
-  pineapple: '菠萝',
-  strawberry: '草莓',
-  kiwi: '猕猴桃',
-  goldenApple: '黄金苹果',
-  freezeBanana: '寒冰香蕉',
-  pomegranate: '秘传石榴',
-}
-
 export const FRUIT_JUICE: Record<FruitKind, string> = {
   watermelon: '#ef3b4c',
   orange: '#ff9a1f',
@@ -372,6 +360,7 @@ interface FruitSprites {
 }
 
 let spriteCache: Record<FruitKind, FruitSprites> | null = null
+let shadowSprite: HTMLCanvasElement | null = null
 
 function makeSpriteCanvas(): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
   const canvas = document.createElement('canvas')
@@ -382,16 +371,28 @@ function makeSpriteCanvas(): { canvas: HTMLCanvasElement; ctx: CanvasRenderingCo
   return { canvas, ctx }
 }
 
+function bakeShadow(): HTMLCanvasElement {
+  const made = makeSpriteCanvas()
+  if (!made) return document.createElement('canvas')
+  const { canvas, ctx } = made
+  const cx = SPRITE_SIZE / 2
+  const cy = SPRITE_SIZE / 2
+  const g = ctx.createRadialGradient(cx, cy, SPRITE_RADIUS * 0.15, cx, cy, SPRITE_RADIUS * 1.15)
+  g.addColorStop(0, 'rgba(0, 0, 0, 0.28)')
+  g.addColorStop(0.65, 'rgba(0, 0, 0, 0.12)')
+  g.addColorStop(1, 'rgba(0, 0, 0, 0)')
+  ctx.fillStyle = g
+  ctx.beginPath()
+  ctx.arc(cx, cy, SPRITE_RADIUS * 1.15, 0, Math.PI * 2)
+  ctx.fill()
+  return canvas
+}
+
 function bakeWhole(kind: FruitKind): HTMLCanvasElement {
   const made = makeSpriteCanvas()
   if (!made) return document.createElement('canvas')
   const { canvas, ctx } = made
-  ctx.translate(SPRITE_SIZE / 2, SPRITE_SIZE / 2 + 4)
-  ctx.fillStyle = 'rgba(0,0,0,0.28)'
-  ctx.beginPath()
-  ctx.ellipse(0, SPRITE_RADIUS * 0.72, SPRITE_RADIUS * 0.72, SPRITE_RADIUS * 0.22, 0, 0, Math.PI * 2)
-  ctx.fill()
-  ctx.translate(0, -4)
+  ctx.translate(SPRITE_SIZE / 2, SPRITE_SIZE / 2)
   drawFruitBody(ctx, kind, SPRITE_RADIUS)
   return canvas
 }
@@ -407,6 +408,7 @@ function bakeHalf(kind: FruitKind, side: 1 | -1): HTMLCanvasElement {
 
 export function ensureFruitSprites(): void {
   if (spriteCache) return
+  shadowSprite = bakeShadow()
   const cache = {} as Record<FruitKind, FruitSprites>
   for (const kind of ALL_FRUIT_KINDS) {
     cache[kind] = {
@@ -434,6 +436,9 @@ export function drawWholeFruit(
   const sprite = spriteCache?.[kind]?.whole
   if (!sprite) return
   const size = SPRITE_SIZE * spriteScale(r)
+  if (shadowSprite) {
+    ctx.drawImage(shadowSprite, x - size / 2 + r * 0.14, y - size / 2 + r * 0.2, size, size)
+  }
   ctx.save()
   ctx.translate(x, y)
   ctx.rotate(rotation)

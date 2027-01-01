@@ -20,7 +20,9 @@ export class GameAudio {
 
   async unlock(): Promise<void> {
     const ctx = this.ensure()
-    if (ctx.state === 'suspended') {
+    if (!ctx) return
+    const state: string = ctx.state
+    if (state !== 'running' && state !== 'closed') {
       try {
         await ctx.resume()
       } catch {
@@ -54,15 +56,18 @@ export class GameAudio {
     src.stop(t + 0.2)
   }
 
-  slice(): void {
+  slice(combo = 1): void {
     const ctx = this.ready()
     if (!ctx || !this.master || !this.noise) return
     const t = ctx.currentTime
+    const jitter = 0.9 + Math.random() * 0.2
+    const comboBoost = 1 + Math.min(8, Math.max(0, combo - 1)) * 0.045
+    const pitch = jitter * comboBoost
 
     const pop = ctx.createOscillator()
     pop.type = 'triangle'
-    pop.frequency.setValueAtTime(420, t)
-    pop.frequency.exponentialRampToValueAtTime(140, t + 0.12)
+    pop.frequency.setValueAtTime(420 * pitch, t)
+    pop.frequency.exponentialRampToValueAtTime(140 * pitch, t + 0.12)
     const popGain = ctx.createGain()
     popGain.gain.setValueAtTime(0.0001, t)
     popGain.gain.exponentialRampToValueAtTime(0.22, t + 0.01)
@@ -76,7 +81,7 @@ export class GameAudio {
     wet.buffer = this.noise
     const wetFilter = ctx.createBiquadFilter()
     wetFilter.type = 'highpass'
-    wetFilter.frequency.value = 1200
+    wetFilter.frequency.value = 1200 * (0.92 + Math.random() * 0.16)
     const wetGain = ctx.createGain()
     wetGain.gain.setValueAtTime(0.18, t)
     wetGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.09)
@@ -85,6 +90,47 @@ export class GameAudio {
     wetGain.connect(this.master)
     wet.start(t)
     wet.stop(t + 0.1)
+  }
+
+  tick(urgent = false): void {
+    const ctx = this.ready()
+    if (!ctx || !this.master) return
+    const t = ctx.currentTime
+    const osc = ctx.createOscillator()
+    osc.type = 'triangle'
+    osc.frequency.setValueAtTime(urgent ? 1046.5 : 880, t)
+    osc.frequency.exponentialRampToValueAtTime(urgent ? 660 : 520, t + 0.05)
+    const gain = ctx.createGain()
+    gain.gain.setValueAtTime(0.0001, t)
+    gain.gain.exponentialRampToValueAtTime(urgent ? 0.13 : 0.09, t + 0.006)
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.06)
+    osc.connect(gain)
+    gain.connect(this.master)
+    osc.start(t)
+    osc.stop(t + 0.065)
+  }
+
+  newRecord(): void {
+    const ctx = this.ready()
+    const master = this.master
+    if (!ctx || !master) return
+    const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5]
+    const t0 = ctx.currentTime
+    notes.forEach((freq, index) => {
+      const osc = ctx.createOscillator()
+      osc.type = index === notes.length - 1 ? 'triangle' : 'sine'
+      osc.frequency.value = freq
+      const gain = ctx.createGain()
+      const t = t0 + index * 0.075
+      const duration = index === notes.length - 1 ? 0.42 : 0.22
+      gain.gain.setValueAtTime(0.0001, t)
+      gain.gain.exponentialRampToValueAtTime(0.16, t + 0.018)
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + duration)
+      osc.connect(gain)
+      gain.connect(master)
+      osc.start(t)
+      osc.stop(t + duration + 0.02)
+    })
   }
 
   combo(count: number): void {
@@ -139,6 +185,10 @@ export class GameAudio {
     filter.Q.value = 0.7
     const gain = ctx.createGain()
     gain.gain.value = 0.035
+    const fadeGain = ctx.createGain()
+    const startAt = ctx.currentTime
+    fadeGain.gain.setValueAtTime(0.0001, startAt)
+    fadeGain.gain.linearRampToValueAtTime(1, startAt + 0.015)
     const lfo = ctx.createOscillator()
     lfo.frequency.value = 18
     const lfoGain = ctx.createGain()
@@ -147,19 +197,39 @@ export class GameAudio {
     lfoGain.connect(gain.gain)
     src.connect(filter)
     filter.connect(gain)
-    gain.connect(this.master)
-    src.start()
-    lfo.start()
+    gain.connect(fadeGain)
+    fadeGain.connect(this.master)
+    src.start(startAt)
+    lfo.start(startAt)
+    let stopped = false
     this.fuseNodes = {
       stop: () => {
-        try {
-          src.stop()
-          lfo.stop()
-        } catch {
-          // Already stopped.
+        if (stopped) return
+        stopped = true
+        const cleanup = () => {
+          try {
+            src.disconnect()
+            lfo.disconnect()
+            lfoGain.disconnect()
+            filter.disconnect()
+            gain.disconnect()
+            fadeGain.disconnect()
+          } catch {
+            // Nodes may already be disconnected.
+          }
         }
-        src.disconnect()
-        lfo.disconnect()
+        try {
+          const now = ctx.currentTime
+          fadeGain.gain.cancelScheduledValues(now)
+          fadeGain.gain.setValueAtTime(Math.max(0.0001, fadeGain.gain.value), now)
+          fadeGain.gain.linearRampToValueAtTime(0.0001, now + 0.015)
+          const stopAt = now + 0.02
+          src.stop(stopAt)
+          lfo.stop(stopAt)
+          window.setTimeout(cleanup, 40)
+        } catch {
+          cleanup()
+        }
       },
     }
   }
@@ -229,7 +299,8 @@ export class GameAudio {
 
   golden(): void {
     const ctx = this.ready()
-    if (!ctx || !this.master) return
+    const master = this.master
+    if (!ctx || !master) return
     const notes = [392, 523.25, 659.25, 783.99, 1046.5]
     const t0 = ctx.currentTime
     notes.forEach((freq, index) => {
@@ -242,7 +313,7 @@ export class GameAudio {
       gain.gain.exponentialRampToValueAtTime(0.14, t + 0.02)
       gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.22)
       osc.connect(gain)
-      gain.connect(this.master!)
+      gain.connect(master)
       osc.start(t)
       osc.stop(t + 0.24)
     })
@@ -276,15 +347,24 @@ export class GameAudio {
     this.noise = null
   }
 
-  private ensure(): AudioContext {
+  private ensure(): AudioContext | null {
     if (!this.ctx) {
-      const ctx = new AudioContext()
-      const master = ctx.createGain()
-      master.gain.value = this.muted ? 0 : 0.9
-      master.connect(ctx.destination)
-      this.ctx = ctx
-      this.master = master
-      this.noise = this.makeNoise(ctx)
+      const AudioCtx =
+        typeof AudioContext !== 'undefined'
+          ? AudioContext
+          : (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!AudioCtx) return null
+      try {
+        const ctx = new AudioCtx()
+        const master = ctx.createGain()
+        master.gain.value = this.muted ? 0 : 0.9
+        master.connect(ctx.destination)
+        this.ctx = ctx
+        this.master = master
+        this.noise = this.makeNoise(ctx)
+      } catch {
+        return null
+      }
     }
     return this.ctx
   }
@@ -292,8 +372,13 @@ export class GameAudio {
   private ready(): AudioContext | null {
     if (this.muted) return null
     const ctx = this.ensure()
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => undefined)
+    if (!ctx) return null
+    const state: string = ctx.state
+    if (state !== 'running') {
+      if (state !== 'closed') {
+        void ctx.resume().catch(() => undefined)
+      }
+      return null
     }
     return ctx
   }

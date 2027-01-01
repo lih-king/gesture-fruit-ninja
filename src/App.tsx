@@ -27,23 +27,46 @@ const INITIAL_HUD: HudState = {
   pip: false,
   muted: false,
   overReason: '',
-  flash: 0,
   fruitsSliced: 0,
   maxCombo: 0,
   newBest: false,
 }
+
+const OVER_GUARD_MS = 350
 
 function formatTime(seconds: number): string {
   return `${Math.max(0, Math.ceil(seconds))}`
 }
 
 function cameraLive(status: CameraStatus): boolean {
-  return status === 'tracking' || status === 'no-hand' || status === 'starting'
+  return status === 'tracking' || status === 'no-hand'
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+}
+
+function isPanelButtonFocused(): boolean {
+  const active = document.activeElement
+  return active instanceof HTMLButtonElement && Boolean(active.closest('.panel'))
 }
 
 function Icon({ children }: { children: ReactNode }) {
   return (
-    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <svg
+      viewBox="0 0 24 24"
+      width="20"
+      height="20"
+      aria-hidden="true"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
       {children}
     </svg>
   )
@@ -101,6 +124,8 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null)
   const gameRef = useRef<FruitGame | null>(null)
   const [hud, setHud] = useState<HudState>(INITIAL_HUD)
+  const [overUnlocked, setOverUnlocked] = useState(false)
+  const overUnlockedRef = useRef(false)
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -117,26 +142,123 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (hud.screen !== 'over') return
+    overUnlockedRef.current = false
+    const timer = window.setTimeout(() => {
+      overUnlockedRef.current = true
+      setOverUnlocked(true)
+    }, OVER_GUARD_MS)
+    return () => {
+      window.clearTimeout(timer)
+      overUnlockedRef.current = false
+      setOverUnlocked(false)
+    }
+  }, [hud.screen])
+
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      if (hud.screen === 'playing' || hud.screen === 'paused') {
+      if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return
+      if (isEditableTarget(event.target)) return
+
+      const key = event.key
+      const lower = key.toLowerCase()
+      const game = gameRef.current
+      if (!game) return
+
+      if (key === 'Escape') {
+        if (hud.screen === 'playing' || hud.screen === 'paused') {
+          event.preventDefault()
+          game.togglePause()
+        }
+        return
+      }
+
+      if (lower === 'p') {
+        if (hud.screen === 'playing' || hud.screen === 'paused') {
+          event.preventDefault()
+          game.togglePause()
+        }
+        return
+      }
+
+      if (key === ' ') {
+        if (hud.screen === 'playing') {
+          event.preventDefault()
+          game.togglePause()
+        } else if (hud.screen === 'paused' && !isPanelButtonFocused()) {
+          event.preventDefault()
+          game.togglePause()
+        } else if (hud.screen === 'over' && overUnlockedRef.current && !isPanelButtonFocused()) {
+          event.preventDefault()
+          game.startMode(hud.mode)
+        }
+        return
+      }
+
+      if (key === 'Enter') {
+        if (hud.screen === 'over' && overUnlockedRef.current && !isPanelButtonFocused()) {
+          event.preventDefault()
+          game.startMode(hud.mode)
+        }
+        return
+      }
+
+      if (lower === 'r') {
+        if (hud.screen === 'playing' || hud.screen === 'paused') {
+          event.preventDefault()
+          game.startMode(hud.mode)
+        } else if (hud.screen === 'over' && overUnlockedRef.current) {
+          event.preventDefault()
+          game.startMode(hud.mode)
+        }
+        return
+      }
+
+      if (lower === 'm') {
         event.preventDefault()
-        gameRef.current?.togglePause()
+        game.toggleMute()
+        return
+      }
+
+      if (lower === 'c') {
+        event.preventDefault()
+        if (hud.screen === 'menu') game.toggleGestureCamera()
+        else game.togglePip()
+        return
+      }
+
+      if (hud.screen === 'menu') {
+        if (key === '1') {
+          event.preventDefault()
+          game.startMode('classic')
+        } else if (key === '2') {
+          event.preventDefault()
+          game.startMode('frenzy')
+        }
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [hud.screen])
+  }, [hud.screen, hud.mode])
 
   const best = hud.mode === 'frenzy' ? hud.bestFrenzy : hud.bestClassic
   const inRound = hud.screen === 'playing' || hud.screen === 'paused' || hud.screen === 'over'
   const cameraOn = cameraLive(hud.cameraStatus)
+  const cameraStarting = hud.cameraStatus === 'starting'
+  const cameraLabel = cameraStarting
+    ? '正在开启摄像头…'
+    : cameraOn
+      ? '摄像头手势 · 已开启'
+      : '摄像头手势 · 一键开启'
   const heat = Math.min(1, hud.combo / 6)
   const highSense = hud.sensitivity === 'high'
+  const overActionsDisabled = hud.screen === 'over' && !overUnlocked
 
   return (
-    <div className={`app ${hud.pip ? 'pip-open' : ''} screen-${hud.screen} ${hud.goldLeft > 0 ? 'gold-fever' : ''} ${hud.freezeLeft > 0 ? 'ice-slow' : ''}`}>
-      <canvas ref={canvasRef} className="game-canvas" />
+    <div
+      className={`app ${hud.pip ? 'pip-open' : ''} screen-${hud.screen} ${hud.goldLeft > 0 ? 'gold-fever' : ''} ${hud.freezeLeft > 0 ? 'ice-slow' : ''}`}
+    >
+      <canvas ref={canvasRef} className="game-canvas" aria-label="手势切水果游戏画布" />
       <video ref={videoRef} className="hidden-video" playsInline muted autoPlay />
       <div className="lantern-vignette" aria-hidden="true" />
       <div className="lantern lantern-left" aria-hidden="true" />
@@ -183,9 +305,11 @@ export default function App() {
                 type="button"
                 className={`icon-btn ${hud.pip ? 'on' : ''}`}
                 onClick={() => gameRef.current?.togglePip()}
+                disabled={cameraStarting}
+                aria-busy={cameraStarting}
                 aria-pressed={hud.pip}
-                aria-label="摄像头小窗 + 21 点骨骼线"
-                title="摄像头小窗 + 21 点骨骼线"
+                aria-label="摄像头小窗 + 21 点骨骼线 (C)"
+                title="摄像头小窗 + 21 点骨骼线 (C)"
               >
                 <CameraIcon />
               </button>
@@ -194,8 +318,8 @@ export default function App() {
                 className="icon-btn"
                 onClick={() => gameRef.current?.toggleMute()}
                 aria-pressed={hud.muted}
-                aria-label={hud.muted ? '取消静音' : '静音'}
-                title={hud.muted ? '取消静音' : '静音'}
+                aria-label={hud.muted ? '取消静音 (M)' : '静音 (M)'}
+                title={hud.muted ? '取消静音 (M)' : '静音 (M)'}
               >
                 {hud.muted ? <MuteIcon /> : <SoundIcon />}
               </button>
@@ -204,8 +328,8 @@ export default function App() {
                   type="button"
                   className="icon-btn"
                   onClick={() => gameRef.current?.togglePause()}
-                  aria-label={hud.screen === 'paused' ? '继续' : '暂停'}
-                  title={hud.screen === 'paused' ? '继续' : '暂停 / 菜单'}
+                  aria-label={hud.screen === 'paused' ? '继续 (Esc / P)' : '暂停 (Esc / P)'}
+                  title={hud.screen === 'paused' ? '继续 (Esc / P)' : '暂停 / 菜单 (Esc / P)'}
                 >
                   {hud.screen === 'paused' ? <PlayIcon /> : <PauseIcon />}
                 </button>
@@ -221,7 +345,8 @@ export default function App() {
               className="icon-btn"
               onClick={() => gameRef.current?.toggleMute()}
               aria-pressed={hud.muted}
-              aria-label={hud.muted ? '取消静音' : '静音'}
+              aria-label={hud.muted ? '取消静音 (M)' : '静音 (M)'}
+              title={hud.muted ? '取消静音 (M)' : '静音 (M)'}
             >
               {hud.muted ? <MuteIcon /> : <SoundIcon />}
             </button>
@@ -232,8 +357,8 @@ export default function App() {
       {hud.goldLeft > 0 || hud.freezeLeft > 0 || hud.dualBlade ? (
         <div className="buff-row">
           {hud.dualBlade ? <span className="buff-chip dual">双刀流</span> : null}
-          {hud.goldLeft > 0 ? <span className="buff-chip gold">黄金狂热 {Math.ceil(hud.goldLeft)}s</span> : null}
-          {hud.freezeLeft > 0 ? <span className="buff-chip ice">寒冰慢放 {Math.ceil(hud.freezeLeft)}s</span> : null}
+          {hud.goldLeft > 0 ? <span className="buff-chip gold">黄金狂热 {hud.goldLeft}s</span> : null}
+          {hud.freezeLeft > 0 ? <span className="buff-chip ice">寒冰慢放 {hud.freezeLeft}s</span> : null}
         </div>
       ) : null}
 
@@ -244,28 +369,30 @@ export default function App() {
       ) : null}
 
       {hud.notice ? (
-        <div key={`toast-${hud.noticeKey}`} className="toast" role="status">
+        <div key={`toast-${hud.noticeKey}`} className="toast" role="status" aria-live="polite">
           {hud.notice}
         </div>
       ) : null}
 
       <div className={`pip-wrap ${hud.pip ? 'visible' : ''}`}>
         <div className="pip-frame">
-          <span className={`live-dot ${hud.cameraStatus === 'tracking' ? 'hot' : cameraOn ? 'warm' : ''}`} />
-          <canvas ref={pipRef} className="pip-canvas" />
+          <span
+            className={`live-dot ${hud.cameraStatus === 'tracking' ? 'hot' : cameraOn || cameraStarting ? 'warm' : ''}`}
+          />
+          <canvas ref={pipRef} className="pip-canvas" aria-label="摄像头手势镜像预览" />
         </div>
         <div className="pip-caption">镜像预览 · 识别区</div>
       </div>
 
       {hud.screen === 'menu' ? (
-        <section className="panel menu-panel">
+        <section className="panel menu-panel" role="dialog" aria-modal="true" aria-labelledby="menu-title">
           <div className="title-emblem">
             <p className="eyebrow">夜之果切道场</p>
             <div className="crest" aria-hidden="true">
               <span className="crest-ring" />
               <span className="emblem-seal">切</span>
             </div>
-            <h1>手势切水果</h1>
+            <h1 id="menu-title">手势切水果</h1>
             <p className="lead">食指即刃，双刀亦可 · 一挥成切</p>
           </div>
 
@@ -310,10 +437,14 @@ export default function App() {
             type="button"
             className={`webcam-badge ${cameraOn ? 'on' : ''}`}
             onClick={() => gameRef.current?.toggleGestureCamera()}
+            disabled={cameraStarting}
+            aria-busy={cameraStarting}
             aria-pressed={cameraOn}
           >
-            <span className={`badge-dot ${hud.cameraStatus === 'tracking' ? 'hot' : cameraOn ? 'warm' : ''}`} />
-            <span>{cameraOn ? '摄像头手势 · 已开启' : '摄像头手势 · 一键开启'}</span>
+            <span
+              className={`badge-dot ${hud.cameraStatus === 'tracking' ? 'hot' : cameraOn || cameraStarting ? 'warm' : ''}`}
+            />
+            <span>{cameraLabel}</span>
           </button>
           <p className="camera-note">{hud.cameraMessage}</p>
 
@@ -326,13 +457,52 @@ export default function App() {
       ) : null}
 
       {hud.screen === 'paused' ? (
-        <section className="panel pause-panel">
+        <section className="panel pause-panel" role="dialog" aria-modal="true" aria-labelledby="pause-title">
           <p className="eyebrow">稍作歇息</p>
-          <h2>已暂停</h2>
+          <h2 id="pause-title">已暂停</h2>
           <p className="lead">道场灯还亮着，随时可以继续挥刀。</p>
+
+          <div className="sense-toggle" role="group" aria-label="手势灵敏度">
+            <span className="sense-label">手势灵敏度</span>
+            <button
+              type="button"
+              className={`sense-btn ${highSense ? '' : 'on'}`}
+              onClick={() => gameRef.current?.setSensitivity('standard')}
+              aria-pressed={!highSense}
+            >
+              标准
+            </button>
+            <button
+              type="button"
+              className={`sense-btn ${highSense ? 'on' : ''}`}
+              onClick={() => gameRef.current?.setSensitivity('high')}
+              aria-pressed={highSense}
+            >
+              高灵敏
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className={`webcam-badge ${cameraOn ? 'on' : ''}`}
+            onClick={() => gameRef.current?.toggleGestureCamera()}
+            disabled={cameraStarting}
+            aria-busy={cameraStarting}
+            aria-pressed={cameraOn}
+          >
+            <span
+              className={`badge-dot ${hud.cameraStatus === 'tracking' ? 'hot' : cameraOn || cameraStarting ? 'warm' : ''}`}
+            />
+            <span>{cameraLabel}</span>
+          </button>
+          <p className="camera-note">{hud.cameraMessage}</p>
+
           <div className="over-actions">
             <button type="button" className="primary" onClick={() => gameRef.current?.togglePause()}>
               继续
+            </button>
+            <button type="button" className="ghost" onClick={() => gameRef.current?.startMode(hud.mode)}>
+              重新开始
             </button>
             <button type="button" className="ghost" onClick={() => gameRef.current?.backToMenu()}>
               返回菜单
@@ -342,17 +512,23 @@ export default function App() {
       ) : null}
 
       {hud.screen === 'over' ? (
-        <section className="panel scorecard">
+        <section className="panel scorecard" role="dialog" aria-modal="true" aria-labelledby="over-title">
           {hud.newBest ? <div className="best-ribbon">新纪录</div> : null}
-          <p className="eyebrow">{hud.overReason === '时间到' ? '时间到' : hud.mode === 'frenzy' ? '狂欢结束' : '挑战结束'}</p>
+          <p className="eyebrow">
+            {hud.overReason === '时间到' ? '时间到' : hud.mode === 'frenzy' ? '狂欢结束' : '挑战结束'}
+          </p>
           <div className={`rank-badge rank-${hud.rank.replace('+', 'plus')}`}>
             <strong>{hud.rank}</strong>
             <span>{hud.rankTitle}</span>
           </div>
-          <h2>{hud.overReason || '本局结束'}</h2>
+          <h2 id="over-title">{hud.overReason || '本局结束'}</h2>
           <p className="final-label">最终得分</p>
           <p className="final-score">{hud.score}</p>
           <dl className="stat-grid">
+            <div>
+              <dt>切开水果</dt>
+              <dd>{hud.fruitsSliced}</dd>
+            </div>
             <div>
               <dt>最高连切</dt>
               <dd>{hud.maxCombo}</dd>
@@ -367,10 +543,20 @@ export default function App() {
             </div>
           </dl>
           <div className="over-actions">
-            <button type="button" className="primary" onClick={() => gameRef.current?.startMode(hud.mode)}>
+            <button
+              type="button"
+              className="primary"
+              disabled={overActionsDisabled}
+              onClick={() => gameRef.current?.startMode(hud.mode)}
+            >
               再来一局
             </button>
-            <button type="button" className="ghost" onClick={() => gameRef.current?.backToMenu()}>
+            <button
+              type="button"
+              className="ghost"
+              disabled={overActionsDisabled}
+              onClick={() => gameRef.current?.backToMenu()}
+            >
               切换模式
             </button>
           </div>

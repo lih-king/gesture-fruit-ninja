@@ -51,22 +51,7 @@ export interface HudState {
   pip: boolean
   muted: boolean
   overReason: string
-  flash: number
   fruitsSliced: number
   maxCombo: number
   newBest: boolean
-}
-
-export interface Point {
-  x: number
-  y: number
-}
-
-export interface BladeSample {
-  x: number
-  y: number
-  vx: number
-  vy: number
-  speed: number
-  predicted: boolean
 }

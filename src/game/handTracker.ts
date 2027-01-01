@@ -94,14 +94,18 @@ function statusFromMediaError(error: unknown): CameraStatus {
   return 'error'
 }
 
+type VisionFileset = Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>
+
 export class HandTracker {
   private landmarker: HandLandmarker | null = null
   private stream: MediaStream | null = null
+  private boundTrack: MediaStreamTrack | null = null
   private video: HTMLVideoElement | null = null
   private lastVideoTime = -1
   private lastTimestamp = 0
   private lastDetectAt = 0
   private starting: Promise<CameraStatus> | null = null
+  private sessionId = 0
   private sampling = false
   private frameHandle = 0
   private detectCanvas: HTMLCanvasElement | null = null
@@ -113,21 +117,33 @@ export class HandTracker {
   private workerDetectId = 0
   private dtInfer = 0
   private minDetectInterval = 32
+  private lastHands: TrackedHand[] = []
+  private onStatusChange: (() => void) | null = null
   status: CameraStatus = 'idle'
   message = '未开启摄像头，可用鼠标或触控游玩'
+
+  setStatusListener(listener: (() => void) | null): void {
+    this.onStatusChange = listener
+  }
+
+  hasActiveStream(): boolean {
+    return this.stream !== null && this.stream.getVideoTracks().some((track) => track.readyState === 'live')
+  }
 
   async start(video: HTMLVideoElement): Promise<CameraStatus> {
     if (this.status === 'tracking' || this.status === 'no-hand') return this.status
     if (this.starting) return this.starting
-    this.starting = this.startInternal(video).finally(() => {
-      this.starting = null
+    const run = this.startInternal(video).finally(() => {
+      if (this.starting === run) this.starting = null
     })
-    return this.starting
+    this.starting = run
+    return run
   }
 
   /** Run detection off the render loop, at most ~30Hz, only when the camera frame advances. */
   startSampling(): void {
     if (this.sampling) return
+    if (!this.hasActiveStream()) return
     this.sampling = true
     this.scheduleSample()
   }
@@ -143,20 +159,20 @@ export class HandTracker {
     this.frameHandle = 0
   }
 
-  detect(now: number): { fresh: boolean; hand: TrackedHand | null } {
+  private detect(now: number): void {
     if (this.workerReady) {
       void this.detectWithWorker(now)
-      return { fresh: false, hand: this.lastHand }
+      return
     }
-    return this.detectOnMain(now)
+    this.detectOnMain(now)
   }
 
-  private detectOnMain(now: number): { fresh: boolean; hand: TrackedHand | null } {
+  private detectOnMain(now: number): void {
     const video = this.video
     const landmarker = this.landmarker
-    if (!video || !landmarker || video.readyState < 2) return { fresh: false, hand: this.lastHand }
-    if (video.currentTime === this.lastVideoTime) return { fresh: false, hand: this.lastHand }
-    if (now - this.lastDetectAt < this.minDetectInterval) return { fresh: false, hand: this.lastHand }
+    if (!video || !landmarker || video.readyState < 2) return
+    if (video.currentTime === this.lastVideoTime) return
+    if (now - this.lastDetectAt < this.minDetectInterval) return
     this.lastVideoTime = video.currentTime
     this.lastDetectAt = now
 
@@ -167,7 +183,7 @@ export class HandTracker {
     try {
       result = landmarker.detectForVideo(source, timestamp)
     } catch {
-      return { fresh: false, hand: this.lastHand }
+      return
     }
     this.noteInference(performance.now() - started)
     this.applyHands(
@@ -176,7 +192,6 @@ export class HandTracker {
         handedness: result.handednesses[index]?.[0]?.categoryName ?? '',
       })),
     )
-    return { fresh: true, hand: this.lastHand }
   }
 
   private async detectWithWorker(now: number): Promise<void> {
@@ -188,11 +203,12 @@ export class HandTracker {
     this.lastVideoTime = video.currentTime
     this.lastDetectAt = now
     this.workerBusy = true
+    const session = this.sessionId
     const timestamp = this.nextTimestamp(now)
     const source = this.compactFrame(video)
     try {
       const bitmap = await createImageBitmap(source)
-      if (!this.workerReady || this.worker !== worker) {
+      if (session !== this.sessionId || !this.workerReady || this.worker !== worker) {
         bitmap.close()
         this.workerBusy = false
         return
@@ -235,8 +251,9 @@ export class HandTracker {
       })
     }
 
+    const prevStatus = this.status
+    const prevMessage = this.message
     this.lastHands = tracked
-    this.lastHand = tracked[0] ?? null
     if (tracked.length === 0) {
       if (this.status === 'tracking' || this.status === 'no-hand') {
         this.status = 'no-hand'
@@ -248,10 +265,9 @@ export class HandTracker {
         tracked.length > 1 ? '双刀流：两只手的食指各自成刃' : '手势追踪中：移动食指切开水果'
     }
     this.handVersion += 1
-  }
-
-  getLastHand(): TrackedHand | null {
-    return this.lastHand
+    if (this.status !== prevStatus || this.message !== prevMessage) {
+      this.notifyStatus()
+    }
   }
 
   getLastHands(): TrackedHand[] {
@@ -267,45 +283,81 @@ export class HandTracker {
   }
 
   stop(): void {
-    this.stopSampling()
-    this.stream?.getTracks().forEach((track) => track.stop())
-    this.stream = null
-    if (this.video) {
-      this.video.srcObject = null
-    }
+    this.sessionId += 1
+    this.starting = null
+    this.releaseMedia()
     this.stopWorker()
+    this.closeLandmarker()
+    this.lastHands = []
+    this.lastVideoTime = -1
+    this.handVersion += 1
+    if (this.status === 'tracking' || this.status === 'no-hand' || this.status === 'starting') {
+      this.status = 'idle'
+      this.message = '未开启摄像头，可用鼠标或触控游玩'
+      this.notifyStatus()
+    }
+  }
+
+  private notifyStatus(): void {
+    this.onStatusChange?.()
+  }
+
+  private closeLandmarker(): void {
     try {
       this.landmarker?.close()
     } catch {
       // Closing a failed graph should not surface to the player.
     }
     this.landmarker = null
-    this.lastHand = null
-    this.lastHands = []
-    this.lastVideoTime = -1
-    if (this.status === 'tracking' || this.status === 'no-hand' || this.status === 'starting') {
-      this.status = 'idle'
-      this.message = '未开启摄像头，可用鼠标或触控游玩'
+  }
+
+  private releaseMedia(): void {
+    this.stopSampling()
+    if (this.boundTrack) {
+      this.boundTrack.removeEventListener('ended', this.onTrackEnded)
+      this.boundTrack = null
+    }
+    this.stream?.getTracks().forEach((track) => track.stop())
+    this.stream = null
+    if (this.video) {
+      this.video.srcObject = null
     }
   }
 
-  private lastHand: TrackedHand | null = null
-  private lastHands: TrackedHand[] = []
+  private onTrackEnded = (): void => {
+    this.sessionId += 1
+    this.starting = null
+    this.releaseMedia()
+    this.stopWorker()
+    this.closeLandmarker()
+    this.lastHands = []
+    this.lastVideoTime = -1
+    this.handVersion += 1
+    this.status = 'unavailable'
+    this.message = '摄像头已断开，已切回鼠标或触控游玩'
+    this.notifyStatus()
+  }
 
   private async startInternal(video: HTMLVideoElement): Promise<CameraStatus> {
+    const session = ++this.sessionId
     this.status = 'starting'
     this.message = '正在开启摄像头与手势模型…'
     this.video = video
+    this.notifyStatus()
 
     if (!navigator.mediaDevices?.getUserMedia) {
+      if (session !== this.sessionId) return this.status
       this.status = 'unavailable'
       this.message = '当前环境无法使用摄像头，可用鼠标或触控游玩'
+      this.notifyStatus()
       return this.status
     }
 
+    let stream: MediaStream
     try {
-      this.stream = await this.openCamera()
+      stream = await this.openCamera()
     } catch (error) {
+      if (session !== this.sessionId) return this.status
       this.status = statusFromMediaError(error)
       this.message =
         this.status === 'denied'
@@ -313,10 +365,23 @@ export class HandTracker {
           : this.status === 'unavailable'
             ? '未找到摄像头，可用鼠标或触控游玩'
             : '摄像头开启失败，可用鼠标或触控游玩'
+      this.notifyStatus()
       return this.status
     }
 
-    video.srcObject = this.stream
+    if (session !== this.sessionId) {
+      stream.getTracks().forEach((track) => track.stop())
+      return this.status
+    }
+
+    this.stream = stream
+    const videoTrack = stream.getVideoTracks()[0] ?? null
+    if (videoTrack) {
+      this.boundTrack = videoTrack
+      videoTrack.addEventListener('ended', this.onTrackEnded)
+    }
+
+    video.srcObject = stream
     video.muted = true
     video.playsInline = true
     try {
@@ -325,23 +390,47 @@ export class HandTracker {
       // Autoplay can fail until a gesture; detection simply waits for frames.
     }
 
-    const workerStarted = await this.startWorker()
+    if (session !== this.sessionId) {
+      this.releaseMedia()
+      return this.status
+    }
+
+    const workerStarted = await this.startWorker(session)
+    if (session !== this.sessionId) {
+      this.stopWorker()
+      this.releaseMedia()
+      return this.status
+    }
+
     if (!workerStarted) {
       const landmarker = await this.createLandmarker()
+      if (session !== this.sessionId) {
+        try {
+          landmarker?.close()
+        } catch {
+          // Ignore close failures on stale landmarker.
+        }
+        this.releaseMedia()
+        return this.status
+      }
       if (!landmarker) {
+        this.releaseMedia()
         this.status = 'error'
         this.message = '手势模型加载失败，可用鼠标或触控游玩'
+        this.notifyStatus()
         return this.status
       }
       this.landmarker = landmarker
     }
+
     this.status = 'no-hand'
     this.message = '摄像头已开启，请把手伸进画面'
+    this.notifyStatus()
     this.startSampling()
     return this.status
   }
 
-  private startWorker(): Promise<boolean> {
+  private startWorker(session: number): Promise<boolean> {
     if (typeof Worker === 'undefined' || typeof createImageBitmap !== 'function') {
       return Promise.resolve(false)
     }
@@ -367,6 +456,10 @@ export class HandTracker {
             handedness: string
           }>
         }>) => {
+          if (session !== this.sessionId || this.worker !== worker) {
+            finish(false)
+            return
+          }
           const data = event.data
           if (data.type === 'ready') {
             this.workerReady = true
@@ -383,15 +476,39 @@ export class HandTracker {
             this.applyHands(data.hands ?? [])
           }
         }
+        worker.onmessageerror = () => {
+          this.workerBusy = false
+        }
         worker.onerror = () => {
           this.workerBusy = false
+          if (session !== this.sessionId) {
+            finish(false)
+            return
+          }
           if (!this.workerReady) {
             finish(false)
             return
           }
           this.stopWorker()
           void this.createLandmarker().then((landmarker) => {
-            if (landmarker && !this.landmarker) this.landmarker = landmarker
+            if (session !== this.sessionId) {
+              try {
+                landmarker?.close()
+              } catch {
+                // Ignore close errors on stale landmarker.
+              }
+              return
+            }
+            if (landmarker) {
+              if (!this.landmarker) this.landmarker = landmarker
+              return
+            }
+            this.releaseMedia()
+            this.lastHands = []
+            this.handVersion += 1
+            this.status = 'error'
+            this.message = '手势追踪意外中断，已切回鼠标或触控游玩'
+            this.notifyStatus()
           })
         }
         worker.postMessage({
@@ -434,14 +551,22 @@ export class HandTracker {
   }
 
   private compactFrame(video: HTMLVideoElement): HTMLCanvasElement | HTMLVideoElement {
-    const width = 320
-    const height = 240
+    const vw = video.videoWidth
+    const vh = video.videoHeight
+    if (!vw || !vh) return video
+    const maxDim = 320
+    const scale = Math.min(1, maxDim / Math.max(vw, vh))
+    const width = Math.max(2, Math.round(vw * scale))
+    const height = Math.max(2, Math.round(vh * scale))
     if (!this.detectCanvas) {
       const canvas = document.createElement('canvas')
       canvas.width = width
       canvas.height = height
       this.detectCanvas = canvas
       this.detectCtx = canvas.getContext('2d', { alpha: false })
+    } else if (this.detectCanvas.width !== width || this.detectCanvas.height !== height) {
+      this.detectCanvas.width = width
+      this.detectCanvas.height = height
     }
     const ctx = this.detectCtx
     if (!ctx || !this.detectCanvas) return video
@@ -450,34 +575,52 @@ export class HandTracker {
   }
 
   private async openCamera(): Promise<MediaStream> {
-    const attempts: MediaTrackConstraints[] = [
+    const attempts: Array<MediaTrackConstraints | boolean> = [
       {
-        facingMode: 'user',
+        facingMode: { ideal: 'user' },
         width: { ideal: 480 },
         height: { ideal: 360 },
         frameRate: { ideal: 60, min: 30 },
       },
       {
-        facingMode: 'user',
+        facingMode: { ideal: 'user' },
         width: { ideal: 320 },
         height: { ideal: 240 },
         frameRate: { ideal: 60, min: 30 },
       },
       {
-        facingMode: 'user',
+        facingMode: { ideal: 'user' },
         width: { ideal: 480 },
         height: { ideal: 360 },
         frameRate: { ideal: 30 },
       },
+      true,
     ]
     let lastError: unknown = null
-    for (const video of attempts) {
+    for (let i = 0; i < attempts.length; i++) {
+      const video = attempts[i]
+      if (video === undefined) continue
       try {
         return await navigator.mediaDevices.getUserMedia({ audio: false, video })
       } catch (error) {
         lastError = error
         const name = error instanceof DOMException ? error.name : ''
-        if (name !== 'OverconstrainedError' && name !== 'ConstraintNotSatisfiedError') throw error
+        if (
+          name === 'NotAllowedError' ||
+          name === 'PermissionDeniedError' ||
+          name === 'SecurityError' ||
+          name === 'NotFoundError' ||
+          name === 'DevicesNotFoundError'
+        ) {
+          throw error
+        }
+        if (
+          name !== 'OverconstrainedError' &&
+          name !== 'ConstraintNotSatisfiedError' &&
+          i === attempts.length - 1
+        ) {
+          throw error
+        }
       }
     }
     throw lastError instanceof Error ? lastError : new Error('camera unavailable')
@@ -485,7 +628,7 @@ export class HandTracker {
 
   private async createLandmarker(): Promise<HandLandmarker | null> {
     for (const wasm of WASM_SOURCES) {
-      let vision
+      let vision: VisionFileset
       try {
         vision = await FilesetResolver.forVisionTasks(wasm)
       } catch {
@@ -501,9 +644,9 @@ export class HandTracker {
               },
               runningMode: 'VIDEO',
               numHands: 2,
-              minHandDetectionConfidence: 0.2,
-              minHandPresenceConfidence: 0.2,
-              minTrackingConfidence: 0.18,
+              minHandDetectionConfidence: 0.35,
+              minHandPresenceConfidence: 0.3,
+              minTrackingConfidence: 0.22,
             })
           } catch {
             // Try the next delegate, model mirror, or WASM source.

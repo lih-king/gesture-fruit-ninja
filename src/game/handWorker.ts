@@ -24,11 +24,14 @@ const workerScope = self as unknown as {
   postMessage: (message: unknown) => void
 }
 
+type VisionFileset = Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>
+
 let landmarker: HandLandmarker | null = null
+let initSeq = 0
 
 async function createLandmarker(wasmSources: string[], modelSources: string[]): Promise<HandLandmarker | null> {
   for (const wasm of wasmSources) {
-    let vision
+    let vision: VisionFileset
     try {
       // Module workers need the ES module WASM loader.
       vision = await FilesetResolver.forVisionTasks(wasm, true)
@@ -45,9 +48,9 @@ async function createLandmarker(wasmSources: string[], modelSources: string[]): 
             },
             runningMode: 'VIDEO',
             numHands: 2,
-            minHandDetectionConfidence: 0.2,
-            minHandPresenceConfidence: 0.2,
-            minTrackingConfidence: 0.18,
+            minHandDetectionConfidence: 0.35,
+            minHandPresenceConfidence: 0.3,
+            minTrackingConfidence: 0.22,
           })
         } catch {
           // Try the next delegate, model mirror, or WASM source.
@@ -61,7 +64,16 @@ async function createLandmarker(wasmSources: string[], modelSources: string[]): 
 workerScope.onmessage = (event) => {
   const message = event.data
   if (message.type === 'init') {
+    const seq = ++initSeq
     void createLandmarker(message.wasmSources, message.modelSources).then((created) => {
+      if (seq !== initSeq) {
+        try {
+          created?.close()
+        } catch {
+          // Closing a cancelled graph should stay silent.
+        }
+        return
+      }
       landmarker = created
       workerScope.postMessage(created ? { type: 'ready' } : { type: 'init-failed' })
     })
@@ -69,6 +81,7 @@ workerScope.onmessage = (event) => {
   }
 
   if (message.type === 'close') {
+    initSeq += 1
     try {
       landmarker?.close()
     } catch {
@@ -82,7 +95,7 @@ workerScope.onmessage = (event) => {
   const bitmap = message.bitmap
   if (!landmarker) {
     bitmap.close()
-    workerScope.postMessage({ type: 'result', id: message.id, landmarks: null })
+    workerScope.postMessage({ type: 'result', id: message.id, hands: [] })
     return
   }
 
